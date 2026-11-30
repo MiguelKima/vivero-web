@@ -2,6 +2,7 @@
 <html lang="es">
 <head>
     <meta charset="UTF-8">
+    <script src="/comun.js"></script>
     <title>Registro de Ventas - Vivero</title>
     <link rel="stylesheet" href="/style.css">
     
@@ -99,7 +100,7 @@
 
                 <div class="form-group">
                     <label>Cantidad de Producto:</label>
-                    <input type="number" id="cant_producto" min="0" value="0" oninput="calcularTotal()">
+                    <input type="text" inputmode="numeric" data-numero="entero" id="cant_producto" value="0" oninput="calcularTotal()">
                 </div>
 
                 <div class="form-group">
@@ -111,7 +112,7 @@
 
                 <div class="form-group">
                     <label>Cantidad de Plantas:</label>
-                    <input type="number" id="cant_planta" min="0" value="0" oninput="calcularTotal()">
+                    <input type="text" inputmode="numeric" data-numero="entero" id="cant_planta" value="0" oninput="calcularTotal()">
                 </div>
 
                 <div class="form-group">
@@ -129,8 +130,8 @@
                 </div>
 
                 <div class="form-group">
-                    <label>Saldo Pendiente / Cambio ($):</label>
-                    <input type="number" id="saldo" step="0.01" min="0" value="0" required>
+                    <label>Saldo Pendiente ($):</label>
+                    <input type="text" inputmode="decimal" data-numero="decimal" id="saldo" value="0" required>
                 </div>
 
                 <!-- Mensaje de Validación / Error Visible (N6 / CU-30) -->
@@ -174,7 +175,7 @@
                 .then(data => {
                     const sel = document.getElementById('id_cliente');
                     sel.innerHTML = '<option value="">Seleccione un cliente</option>';
-                    data.forEach(c => sel.innerHTML += `<option value="${c.ID_CLI}">${c.NOM_CLI} (${c.ID_CLI})</option>`);
+                    data.forEach(c => sel.innerHTML += `<option value="${esc(c.ID_CLI)}">${esc(c.NOM_CLI)} (${esc(c.ID_CLI)})</option>`);
                 });
 
             fetch('/api/productos')
@@ -185,7 +186,7 @@
                     sel.innerHTML = '<option value="">Ninguno / Seleccione producto</option>';
                     data.forEach(p => {
                         const precio = parseFloat(p.PREC_PRO) || 0;
-                        sel.innerHTML += `<option value="${p.ID_PRO}">${p.DESC_PRO} ($${precio.toFixed(2)})</option>`;
+                        sel.innerHTML += `<option value="${esc(p.ID_PRO)}">${esc(p.DESC_PRO)} ($${precio.toFixed(2)})</option>`;
                     });
                 });
 
@@ -197,7 +198,7 @@
                     sel.innerHTML = '<option value="">Ninguna / Seleccione planta</option>';
                     data.forEach(pl => {
                         const precio = parseFloat(pl.PREC_PLANTA) || 0;
-                        sel.innerHTML += `<option value="${pl.ID_PLANTA}">${pl.NOM_COM || pl.NOM_CTFO} ($${precio.toFixed(2)})</option>`;
+                        sel.innerHTML += `<option value="${esc(pl.ID_PLANTA)}">${esc(pl.NOM_COM || pl.NOM_CTFO)} ($${precio.toFixed(2)})</option>`;
                     });
                 });
 
@@ -259,6 +260,7 @@
                                     <th style="padding: 10px;">Fecha</th>
                                     <th style="padding: 10px;">Pago</th>
                                     <th style="padding: 10px;">Total</th>
+                                    <th style="padding: 10px;">Saldo Pendiente</th>
                                     <th style="padding: 10px; text-align: center;">Ticket</th>
                                 </tr>
                             </thead>
@@ -269,13 +271,14 @@
                         const fechaFormateada = new Date(v.FECHA_COMP).toLocaleString();
                         tabla += `
                             <tr style="border-bottom: 1px solid #dee2e6;">
-                                <td style="padding: 10px;">${v.ID_VEN}</td>
-                                <td style="padding: 10px;">${v.NOM_CLI}</td>
+                                <td style="padding: 10px;">${esc(v.ID_VEN)}</td>
+                                <td style="padding: 10px;">${esc(v.NOM_CLI)}</td>
                                 <td style="padding: 10px;">${fechaFormateada}</td>
-                                <td style="padding: 10px;">${v.FORM_PAGO}</td>
+                                <td style="padding: 10px;">${esc(v.FORM_PAGO)}</td>
                                 <td style="padding: 10px; font-weight: bold;">$${parseFloat(v.TOT_PAGO).toFixed(2)}</td>
+                                <td style="padding: 10px;">$${parseFloat(v.SALDO_PAGO || 0).toFixed(2)}</td>
                                 <td style="padding: 10px; text-align: center;">
-                                    <button type="button" onclick="verTicket('${v.ID_VEN}')" style="background-color: var(--secondary-color); padding: 6px 12px; font-size: 13px;">Ver Ticket</button>
+                                    <button type="button" onclick="verTicket('${escJs(v.ID_VEN)}')" style="background-color: var(--secondary-color); padding: 6px 12px; font-size: 13px;">Ver Ticket</button>
                                 </td>
                             </tr>
                         `;
@@ -301,18 +304,18 @@
                     <center><strong>VIVERO LA PLAZA</strong><br>
                     Sistema de Administración<br>
                     ----------------------------------</center>
-                    <strong>Ticket:</strong> ${v.ID_VEN}<br>
+                    <strong>Ticket:</strong> ${esc(v.ID_VEN)}<br>
                     <strong>Fecha:</strong> ${fechaFormateada}<br>
-                    <strong>Cliente:</strong> ${v.NOM_CLI}<br>
+                    <strong>Cliente:</strong> ${esc(v.NOM_CLI)}<br>
                     <strong>Cajero:</strong> ${cajeroActual}<br>
                     ----------------------------------<br>
                     <strong>Artículo(s):</strong><br>
-                    - Prod: ${v.DESC_PRO}<br>
-                    - Planta: ${v.NOM_PLANTA}<br>
+                    - Prod: ${esc(v.DESC_PRO)}<br>
+                    - Planta: ${esc(v.NOM_PLANTA)}<br>
                     ----------------------------------<br>
-                    <strong>Forma Pago:</strong> ${v.FORM_PAGO}<br>
-                    <strong>Total Pagado:</strong> $${parseFloat(v.TOT_PAGO).toFixed(2)}<br>
-                    <strong>Saldo / Cambio:</strong> $${parseFloat(v.SALDO_PAGO).toFixed(2)}<br>
+                    <strong>Forma Pago:</strong> ${esc(v.FORM_PAGO)}<br>
+                    <strong>Total de la Venta:</strong> $${parseFloat(v.TOT_PAGO).toFixed(2)}<br>
+                    <strong>Saldo Pendiente:</strong> $${parseFloat(v.SALDO_PAGO || 0).toFixed(2)}<br>
                     <center>----------------------------------<br>
                     ¡GRACIAS POR SU COMPRA!</center>
                 </div>
@@ -337,7 +340,7 @@
                 if (banner) banner.style.display = 'none';
             } else {
                 if (txtEl) { txtEl.innerText = texto; txtEl.style.display = 'block'; }
-                if (contEl) { contEl.innerHTML = `<p style="font-size: 15px; margin: 15px 0;">${texto}</p>`; contEl.style.display = 'block'; }
+                if (contEl) { contEl.innerHTML = `<p style="font-size: 15px; margin: 15px 0;">${esc(texto)}</p>`; contEl.style.display = 'block'; }
                 if (btnImp) btnImp.style.display = 'none';
                 if (banner) {
                     banner.innerText = texto;

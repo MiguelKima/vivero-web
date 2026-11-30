@@ -2,6 +2,7 @@
 <html lang="es">
 <head>
     <meta charset="UTF-8">
+    <script src="/comun.js"></script>
     <title>Catálogo de Servicios - Vivero</title>
     <link rel="stylesheet" href="/style.css">
     
@@ -57,7 +58,7 @@
             <form novalidate onsubmit="guardarCatalogo(event)">
                 <div class="form-group">
                     <label>Nombre del Servicio:</label>
-                    <input type="text" id="nom_serv" required pattern=".*\S+.*" title="El nombre del servicio no puede estar vacío ni compuesto solo por espacios." placeholder="Ej. Mantenimiento de áreas verdes">
+                    <input type="text" id="nom_serv" maxlength="150" required pattern=".*\S+.*" title="El nombre del servicio no puede estar vacío ni compuesto solo por espacios." placeholder="Ej. Mantenimiento de áreas verdes">
                 </div>
                 <div class="form-group">
                     <label>Descripción (Opcional):</label>
@@ -65,7 +66,7 @@
                 </div>
                 <div class="form-group">
                     <label>Costo Estándar ($):</label>
-                    <input type="number" id="costo_est" step="0.01" min="0" placeholder="Ej. 150.00">
+                    <input type="text" inputmode="decimal" data-numero="decimal" id="costo_est" placeholder="Ej. 150.00">
                 </div>
                 <button type="submit">Guardar en Catálogo</button>
             </form>
@@ -96,12 +97,6 @@
         }
 
         // Detección de inyecciones SQL y etiquetas HTML (V-01 / V-07)
-        function contieneSqlOHtml(valor) {
-            if (!valor || typeof valor !== 'string') return false;
-            const regexSql = /(\b(SELECT|INSERT|UPDATE|DELETE|DROP|CREATE|ALTER|TRUNCATE|EXEC(UTE)?|UNION|MERGE|GRANT|REVOKE)\b|--|\/\*|\*\/|;|\bOR\b\s+['"\d\w]+=\s*['"\d\w]+|\bAND\b\s+['"\d\w]+=\s*['"\d\w]+)/i;
-            const regexHtml = /(<[^>]*>|<\s*script\b|javascript:|on\w+\s*=|style\s*=|iframe|object|embed|[<>])/i;
-            return regexSql.test(valor) || regexHtml.test(valor);
-        }
 
         function esNombreValido(str) {
             if (!str || typeof str !== 'string') return false;
@@ -128,20 +123,7 @@
                 return;
             }
 
-            // Validación contra inyección SQL y etiquetas HTML (V-01 / V-07)
-            if (contieneSqlOHtml(nom_serv)) {
-                document.getElementById('tituloModal').innerText = "Validación de Seguridad";
-                document.getElementById('textoModal').innerText = "El nombre del servicio contiene caracteres o instrucciones no permitidas (V-01 / V-07).";
-                document.getElementById('modalMensaje').style.display = 'flex';
-                return;
-            }
 
-            if (desc_serv && contieneSqlOHtml(desc_serv)) {
-                document.getElementById('tituloModal').innerText = "Validación de Seguridad";
-                document.getElementById('textoModal').innerText = "La descripción contiene instrucciones SQL o etiquetas HTML no permitidas (V-01 / V-07).";
-                document.getElementById('modalMensaje').style.display = 'flex';
-                return;
-            }
 
             let costo_est = 0;
             if (costoEstRaw !== '' && costoEstRaw !== null && costoEstRaw !== undefined) {

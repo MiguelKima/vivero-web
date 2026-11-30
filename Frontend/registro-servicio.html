@@ -2,6 +2,7 @@
 <html lang="es">
 <head>
     <meta charset="UTF-8">
+    <script src="/comun.js"></script>
     <title>Registro de Servicios - Vivero</title>
     <link rel="stylesheet" href="/style.css">
     
@@ -79,7 +80,7 @@
 
                 <div class="form-group">
                     <label>Costo del Servicio ($):</label>
-                    <input type="number" id="costo" step="0.01" min="0" placeholder="Ej. 200.00">
+                    <input type="text" inputmode="decimal" data-numero="decimal" id="costo" placeholder="Ej. 200.00">
                 </div>
 
                 <div class="form-group">
@@ -108,12 +109,6 @@
         let listaCatalogo = [];
 
         // Detección de inyecciones SQL y etiquetas HTML peligrosas (CU-36 / V-01 / V-07)
-        function contieneSqlOHtml(valor) {
-            if (!valor || typeof valor !== 'string') return false;
-            const regexSql = /(\b(SELECT|INSERT|UPDATE|DELETE|DROP|CREATE|ALTER|TRUNCATE|EXEC(UTE)?|UNION|MERGE|GRANT|REVOKE)\b|--|\/\*|\*\/|;|\bOR\b\s+['"\d\w]+=\s*['"\d\w]+|\bAND\b\s+['"\d\w]+=\s*['"\d\w]+)/i;
-            const regexHtml = /(<[^>]*>|<\s*script\b|javascript:|on\w+\s*=|style\s*=|iframe|object|embed|[<>])/i;
-            return regexSql.test(valor) || regexHtml.test(valor);
-        }
 
         window.onload = function() {
             // Asignar fecha actual por defecto al campo de fecha
@@ -128,7 +123,7 @@
                     sel.innerHTML = '<option value="">Seleccione un cliente</option>';
                     if(data && data.length > 0) {
                         data.forEach(c => {
-                            sel.innerHTML += `<option value="${c.ID_CLI}">${c.NOM_CLI} (${c.ID_CLI})</option>`;
+                            sel.innerHTML += `<option value="${esc(c.ID_CLI)}">${esc(c.NOM_CLI)} (${esc(c.ID_CLI)})</option>`;
                         });
                     } else {
                         sel.innerHTML = '<option value="">No hay clientes registrados</option>';
@@ -144,7 +139,7 @@
                     const sel = document.getElementById('catalogo_serv');
                     if(data && data.length > 0) {
                         data.forEach(s => {
-                            sel.innerHTML += `<option value="${s.ID_CAT_SERV}">${s.NOM_SERV} - $${s.COSTO_EST.toFixed(2)}</option>`;
+                            sel.innerHTML += `<option value="${esc(s.ID_CAT_SERV)}">${esc(s.NOM_SERV)} - $${s.COSTO_EST.toFixed(2)}</option>`;
                         });
                     }
                 })
@@ -158,7 +153,7 @@
                     sel.innerHTML = '<option value="">-- Seleccione un empleado (Opcional) --</option>';
                     if(data && data.length > 0) {
                         data.forEach(e => {
-                            sel.innerHTML += `<option value="${e.ID_EMP}">${e.NOM_EMP} (${e.PUE_EMP || 'Empleado'})</option>`;
+                            sel.innerHTML += `<option value="${esc(e.ID_EMP)}">${esc(e.NOM_EMP)} (${esc(e.PUE_EMP || 'Empleado')})</option>`;
                         });
                     } else {
                         sel.innerHTML = '<option value="">Sin empleados registrados</option>';
@@ -205,8 +200,7 @@
                 mes = parseInt(matchDMY[2], 10);
                 anio = parseInt(matchDMY[3], 10);
             } else {
-                const d = new Date(str);
-                return !isNaN(d.getTime());
+                return false;
             }
 
             if (anio < 1000 || anio > 9999) return false;
@@ -242,6 +236,14 @@
                 return;
             }
 
+            const campoFecha = document.getElementById('fecha_ejec');
+            if (!fecha_ejec || campoFecha.validity.badInput) {
+                document.getElementById('tituloModal').innerText = "Validación";
+                document.getElementById('textoModal').innerText = "La fecha del servicio es obligatoria y debe ser una fecha existente (por ejemplo, 31/02/2026 no existe).";
+                document.getElementById('modalMensaje').style.display = 'flex';
+                return;
+            }
+
             if (fecha_ejec && fecha_ejec.trim()) {
                 if (!esFechaValida(fecha_ejec.trim())) {
                     document.getElementById('tituloModal').innerText = "Validación";
@@ -253,7 +255,7 @@
 
             let costo = 0;
             if (costoRaw !== '' && costoRaw !== null && costoRaw !== undefined) {
-                const parsedCosto = parseFloat(String(costoRaw).replace(/[^0-9.-]/g, ''));
+                const parsedCosto = Number(costoRaw);
                 if (isNaN(parsedCosto) || parsedCosto < 0) {
                     document.getElementById('tituloModal').innerText = "Validación";
                     document.getElementById('textoModal').innerText = "El costo del servicio debe ser mayor o igual a 0 y no puede ser negativo (RN-33).";
@@ -276,13 +278,6 @@
                 return;
             }
 
-            // Validación de inyección SQL y etiquetas HTML (CU-36 / V-01 / V-07)
-            if (contieneSqlOHtml(trabajo)) {
-                document.getElementById('tituloModal').innerText = "Validación de Seguridad";
-                document.getElementById('textoModal').innerText = "El trabajo realizado contiene instrucciones SQL o etiquetas HTML no permitidas (V-01 / V-07).";
-                document.getElementById('modalMensaje').style.display = 'flex';
-                return;
-            }
 
             if (trabajo.length > 200) {
                 document.getElementById('tituloModal').innerText = "Aviso";

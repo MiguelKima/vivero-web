@@ -5,131 +5,6 @@ const cors = require('cors');
 const path = require('path');
 const crypto = require('crypto');
 
-// Validación y sanitización con express-validator (CU-25 / V-01 / V-07)
-let body, validationResult;
-try {
-    const ev = require('express-validator');
-    body = ev.body;
-    validationResult = ev.validationResult;
-} catch (e) {
-    const crearCadenaValidacion = (campo) => {
-        const validadores = [];
-        const sanitizadores = [];
-
-        const middleware = (req, res, next) => {
-            req._validationErrors = req._validationErrors || [];
-            for (const v of validadores) {
-                try {
-                    const ok = v(req);
-                    if (!ok) {
-                        req._validationErrors.push({ msg: v.msg || `El campo ${campo} es inválido.` });
-                        break;
-                    }
-                } catch (err) {
-                    req._validationErrors.push({ msg: err.message || `El campo ${campo} es inválido.` });
-                    break;
-                }
-            }
-            for (const s of sanitizadores) {
-                s(req);
-            }
-            if (typeof next === 'function') next();
-        };
-
-        middleware.trim = () => {
-            sanitizadores.push((req) => {
-                if (req.body && typeof req.body[campo] === 'string') {
-                    req.body[campo] = req.body[campo].trim();
-                }
-            });
-            return middleware;
-        };
-
-        middleware.escape = () => {
-            sanitizadores.push((req) => {
-                if (req.body && typeof req.body[campo] === 'string') {
-                    req.body[campo] = req.body[campo]
-                        .replace(/&/g, '&amp;')
-                        .replace(/</g, '&lt;')
-                        .replace(/>/g, '&gt;')
-                        .replace(/"/g, '&quot;')
-                        .replace(/'/g, '&#x27;');
-                }
-            });
-            return middleware;
-        };
-
-        middleware.notEmpty = () => {
-            const valFn = (req) => {
-                const val = req.body ? req.body[campo] : undefined;
-                return val !== undefined && val !== null && String(val).trim().length > 0;
-            };
-            validadores.push(valFn);
-            return middleware;
-        };
-
-        middleware.withMessage = (msg) => {
-            if (validadores.length > 0) {
-                validadores[validadores.length - 1].msg = msg;
-            }
-            return middleware;
-        };
-
-        middleware.optional = () => middleware;
-
-        middleware.custom = (fn) => {
-            const valFn = (req) => fn(req.body ? req.body[campo] : undefined, { req });
-            validadores.push(valFn);
-            return middleware;
-        };
-
-        return new Proxy(middleware, {
-            get(target, prop) {
-                if (prop in target) {
-                    return target[prop];
-                }
-                return () => middleware;
-            }
-        });
-    };
-
-    body = (campo) => crearCadenaValidacion(campo);
-    validationResult = (req) => ({
-        isEmpty: () => !req._validationErrors || req._validationErrors.length === 0,
-        array: () => req._validationErrors || []
-    });
-}
-
-// Detección de inyecciones SQL y etiquetas HTML peligrosas (CU-25 / CU-36 / V-01 / V-07)
-function contieneSqlOHtml(valor) {
-    if (!valor || typeof valor !== 'string') return false;
-    const regexSql = /(\b(SELECT|INSERT|UPDATE|DELETE|DROP|CREATE|ALTER|TRUNCATE|EXEC(UTE)?|UNION|MERGE|GRANT|REVOKE)\b|--|\/\*|\*\/|;|\bOR\b\s+['"\d\w]+=\s*['"\d\w]+|\bAND\b\s+['"\d\w]+=\s*['"\d\w]+)/i;
-    const regexHtml = /(<[^>]*>|<\s*script\b|javascript:|on\w+\s*=|style\s*=|iframe|object|embed|[<>])/i;
-    return regexSql.test(valor) || regexHtml.test(valor);
-}
-
-// Sanitización de entradas contra inyecciones SQL y etiquetas HTML (CU-52 / V-01 / V-07)
-function sanitizarSqlYHtml(valor) {
-    if (valor === undefined || valor === null) return valor;
-    let limpio = String(valor).trim();
-    // 1. Sanitización contra XSS y HTML (V-07):
-    limpio = limpio.replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '');
-    limpio = limpio.replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, '');
-    limpio = limpio.replace(/<[^>]+>/g, '');
-    limpio = limpio.replace(/javascript\s*:/gi, '');
-    limpio = limpio.replace(/on\w+\s*=/gi, '');
-    limpio = limpio.replace(/</g, '').replace(/>/g, '');
-
-    // 2. Sanitización contra Inyección SQL (V-01):
-    limpio = limpio.replace(/--+/g, '');
-    limpio = limpio.replace(/\/\*[\s\S]*?\*\//g, '');
-    limpio = limpio.replace(/;/g, '');
-    limpio = limpio.replace(/\b(DROP|TRUNCATE|ALTER|EXEC(UTE)?)\s+(TABLE|DATABASE|PROC(EDURE)?|VIEW)(\s+[a-zA-Z0-9_#]+)?\b/gi, '');
-    limpio = limpio.replace(/'\s*(OR|AND)\s*['\d\w]+\s*=\s*['\d\w]+/gi, '');
-
-    return limpio.trim();
-}
-
 const app = express();
 app.use(cors());
 app.use(express.json());
@@ -220,6 +95,115 @@ function verificarPassword(passwordIngresada, passwordAlmacenada) {
     return ingresada === almacenada;
 }
 
+// --- SESIÓN FIRMADA Y CONTROL DE ACCESO (RN-06 / RN-07 / RN-11 / RN-34 / RN-35) ---
+// La identidad y el rol salen del token y de la base de datos, nunca de lo que declare el navegador.
+const SECRETO_SESION = process.env.SESSION_SECRET
+    || crypto.createHash('sha256').update('vivero-sesion:' + (process.env.DATABASE_URL || crypto.randomBytes(32).toString('hex'))).digest('hex');
+const DURACION_SESION_MS = 8 * 60 * 60 * 1000;
+
+function firmar(datos) {
+    return crypto.createHmac('sha256', SECRETO_SESION).update(datos).digest('base64url');
+}
+
+function crearToken(username) {
+    const datos = Buffer.from(JSON.stringify({ u: username, exp: Date.now() + DURACION_SESION_MS })).toString('base64url');
+    return `${datos}.${firmar(datos)}`;
+}
+
+function leerToken(token) {
+    const [datos, firma] = String(token || '').split('.');
+    if (!datos || !firma) return null;
+    const esperada = Buffer.from(firmar(datos));
+    const recibida = Buffer.from(firma);
+    if (esperada.length !== recibida.length || !crypto.timingSafeEqual(esperada, recibida)) return null;
+    try {
+        const contenido = JSON.parse(Buffer.from(datos, 'base64url').toString('utf8'));
+        return contenido.exp > Date.now() ? contenido : null;
+    } catch (e) {
+        return null;
+    }
+}
+
+function esEstadoActivo(estado) {
+    return String(estado ?? 'Activo').trim().toLowerCase() === 'activo';
+}
+
+function esRolAdmin(rol) {
+    const r = String(rol || '').trim().toLowerCase();
+    return r === 'admin' || r === 'administrador';
+}
+
+// Altas permitidas a Admin y Empleado (CU-05, CU-08, CU-09, CU-11, CU-12, CU-13). Todo lo demás que escribe es solo Admin.
+const ALTAS_PARA_EMPLEADO = ['/clientes', '/productos', '/plantas', '/pedidos', '/ventas', '/servicios'];
+const RUTAS_SOLO_ADMIN = /^\/(usuarios|auditoria|mantenimiento|test)(\/|$)/;
+
+app.use('/api', async (req, res, next) => {
+    const ruta = req.path.replace(/\/+$/, '').toLowerCase() || '/';
+    if (ruta === '/login') return next();
+
+    const cabecera = String(req.headers.authorization || '');
+    const sesion = leerToken(cabecera.startsWith('Bearer ') ? cabecera.slice(7) : '');
+    if (!sesion) {
+        return res.status(401).json({ exito: false, error: 'Debe iniciar sesión para usar el sistema (RN-07).' });
+    }
+
+    try {
+        const r = await pool.query(
+            'SELECT TRIM(USERNAME) AS "USERNAME", TRIM(ROL) AS "ROL", ID_EMP AS "ID_EMP", ESTADO AS "ESTADO" FROM USUARIOS WHERE TRIM(USERNAME) = $1',
+            [sesion.u]
+        );
+        const usuario = r.rows[0];
+        if (!usuario || !esEstadoActivo(usuario.ESTADO)) {
+            return res.status(401).json({ exito: false, error: 'Su cuenta se encuentra inactiva o ya no existe (RN-11).' });
+        }
+        req.usuario = usuario;
+    } catch (err) {
+        console.error('Error al validar la sesión:', err.message);
+        return res.status(500).json({ exito: false, error: 'No se pudo validar la sesión.' });
+    }
+
+    const esLectura = req.method === 'GET' || req.method === 'HEAD';
+    const requiereAdmin = RUTAS_SOLO_ADMIN.test(ruta)
+        || (!esLectura && !(req.method === 'POST' && ALTAS_PARA_EMPLEADO.includes(ruta)));
+    if (requiereAdmin && !esRolAdmin(req.usuario.ROL)) {
+        return res.status(403).json({ exito: false, error: 'Acceso denegado. Se requieren permisos de Administrador para realizar esta acción (RN-34 / RN-35).' });
+    }
+    next();
+});
+
+// --- LONGITUDES MÁXIMAS Y CAMPOS OBLIGATORIOS (RN-12 / RN-19, script SQL 22.1) ---
+const LONGITUDES = {
+    TIP_SUM: 100, NOM_PROV: 150, RFC_PROV: 20, DIR_PROV: 250, CON_PROV: 150, PRO_PROV: 250,
+    NOM_CLI: 150, DIR_CLI: 250, TEL_CLI: 20, COR_CLI: 150, PREF_CLI: 250,
+    TIP_EMP: 50, CURP_EMP: 20, NOM_EMP: 150, DIR_EMP: 250, PUE_EMP: 80, HOR_EMP: 50,
+    NOM_SERV: 150, TIP_PRO: 80, DESC_PRO: 200, TIP_PLANTA: 80, NOM_CTFO: 150, NOM_COM: 150, TAM_PLANT: 50,
+    USERNAME: 80, DIR_ENVIO: 250, TIEM_ENTREGA: 50, TRAB_REAL: 200
+};
+// Nombre que usa cada formulario de alta -> columna
+const COLUMNA_POR_CAMPO = {
+    '/plantas': { tipo: 'TIP_PLANTA', cientifico: 'NOM_CTFO', comun: 'NOM_COM', tamano: 'TAM_PLANT' },
+    '/servicios': { trabajo: 'TRAB_REAL' }
+};
+const CAMPOS_OBLIGATORIOS = ['NOM_PROV', 'NOM_CLI', 'NOM_EMP', 'DESC_PRO', 'NOM_CTFO', 'NOM_COM', 'NOM_SERV', 'TRAB_REAL', 'USERNAME', 'ROL', 'ESTADO'];
+
+app.use('/api', (req, res, next) => {
+    if (req.method !== 'POST' && req.method !== 'PUT') return next();
+    const ruta = '/' + (req.path.split('/')[1] || '').toLowerCase();
+    const datos = ruta === '/actualizar' ? req.body?.campos : req.body;
+    const alias = COLUMNA_POR_CAMPO[ruta] || {};
+    for (const [campo, valor] of Object.entries(datos || {})) {
+        const columna = alias[campo.toLowerCase()] || campo.toUpperCase();
+        const maximo = LONGITUDES[columna];
+        if (maximo && typeof valor === 'string' && valor.trim().length > maximo) {
+            return res.status(400).json({ exito: false, error: `El campo ${columna} no puede exceder los ${maximo} caracteres (RN-19).` });
+        }
+        if (ruta === '/actualizar' && CAMPOS_OBLIGATORIOS.includes(columna) && String(valor ?? '').trim() === '') {
+            return res.status(400).json({ exito: false, error: `El campo ${columna} es obligatorio y no puede quedar vacío (RN-12).` });
+        }
+    }
+    next();
+});
+
 // --- API BACKEND ---
 
 // Login con validación de estado Activo / Inactivo y Hash Criptográfico (RN-41 / N10 / CU-5 / V-01)
@@ -269,13 +253,13 @@ app.post('/api/login', async (req, res) => {
             }
         }
 
-        if (usuario.ESTADO && usuario.ESTADO.toLowerCase() === 'inactivo') {
+        if (!esEstadoActivo(usuario.ESTADO)) {
             return res.json({ 
                 exito: false, 
                 error: 'Su cuenta se encuentra inactiva. Comuníquese con el administrador del sistema.' 
             });
         }
-        res.json({ exito: true, usuario: { USERNAME: usuario.USERNAME, ROL: usuario.ROL } });
+        res.json({ exito: true, token: crearToken(usuario.USERNAME), usuario: { USERNAME: usuario.USERNAME, ROL: usuario.ROL } });
     } catch (err) {
         console.error('Error en login:', err.message, err.detail);
         res.status(500).json({ error: 'Error del servidor: ' + err.message });
@@ -484,6 +468,10 @@ function responderErrorPostgres(res, err, idPropuesto, mensajePorDefecto, logPre
         return res.status(500).json({ exito: false, error: 'La referencia no existe' });
     }
 
+    if (codigo === '22001') {
+        return res.status(400).json({ exito: false, error: 'Un texto excede la longitud máxima permitida (RN-19).' });
+    }
+
     if (codigo === '23502') {
         return res.status(500).json({ exito: false, error: 'Falta un campo obligatorio' });
     }
@@ -496,6 +484,14 @@ function responderErrorPostgres(res, err, idPropuesto, mensajePorDefecto, logPre
     }
 
     return res.status(500).json({ exito: false, error: mensajePorDefecto });
+}
+
+// Convierte a número solo si TODO el valor es numérico; en cualquier otro caso devuelve NaN
+function aNumero(valor) {
+    if (typeof valor === 'number') return Number.isFinite(valor) ? valor : NaN;
+    if (typeof valor !== 'string') return NaN;
+    const txt = valor.trim();
+    return /^-?(\d+(\.\d+)?|\.\d+)$/.test(txt) ? Number(txt) : NaN;
 }
 
 // Validador compartido para nombres y descripciones (E15 / N1):
@@ -553,9 +549,7 @@ function esFechaValida(valor) {
         mes = parseInt(matchDMY[2], 10);
         anio = parseInt(matchDMY[3], 10);
     } else {
-        const d = new Date(str);
-        if (isNaN(d.getTime())) return false;
-        return true;
+        return false;
     }
 
     if (anio < 1000 || anio > 9999) return false;
@@ -703,9 +697,9 @@ app.post('/api/clientes', async (req, res) => {
 
         id_cli = await generarSiguienteId('CLIENTES', 'ID_CLI', 'CLI');
 
-        const comLimpio = com_cli && typeof com_cli === 'string' && com_cli.trim() ? sanitizarSqlYHtml(com_cli.trim()) : null;
-        const prefLimpio = pref_cli && typeof pref_cli === 'string' && pref_cli.trim() ? sanitizarSqlYHtml(pref_cli.trim()) : null;
-        const dirLimpio = dir_cli && typeof dir_cli === 'string' && dir_cli.trim() ? sanitizarSqlYHtml(dir_cli.trim()) : null;
+        const comLimpio = com_cli && typeof com_cli === 'string' && com_cli.trim() ? com_cli.trim() : null;
+        const prefLimpio = pref_cli && typeof pref_cli === 'string' && pref_cli.trim() ? pref_cli.trim() : null;
+        const dirLimpio = dir_cli && typeof dir_cli === 'string' && dir_cli.trim() ? dir_cli.trim() : null;
 
         // Guardar NULL en campos opcionales si vienen vacíos o con solo espacios (E32)
         await pool.query(`
@@ -727,56 +721,19 @@ app.post('/api/clientes', async (req, res) => {
     }
 });
 
-// Funciones de validación de rol de Administrador en Backend (CU-18 / RN-34 / RN-35)
+// Rol y usuario del solicitante: siempre los de la sesión verificada (CU-18 / RN-34 / RN-35)
 function obtenerRolSolicitante(req) {
-    return req.headers['x-rol-usuario'] || 
-           req.headers['x-role'] || 
-           req.headers['role'] || 
-           req.headers['x-user-role'] ||
-           req.body?.rol_solicitante || 
-           req.body?.rolUsuario || 
-           req.query?.rol_solicitante || 
-           req.query?.rolUsuario;
+    return req.usuario?.ROL;
 }
 
 function obtenerUsuarioSolicitante(req) {
-    return req.headers['x-usuario'] || 
-           req.headers['x-user'] || 
-           req.headers['x-username'] ||
-           req.body?.usuarioLogueado || 
-           req.body?.usuario_solicitante || 
-           req.body?.solicitante || 
-           req.query?.usuarioLogueado || 
-           req.query?.usuario_solicitante;
+    return req.usuario?.USERNAME;
 }
 
 async function verificarAccesoAdmin(req, res) {
-    const rol = obtenerRolSolicitante(req);
-    if (rol && rol.toLowerCase() !== 'admin' && rol.toLowerCase() !== 'administrador') {
-        res.status(403).json({ 
-            exito: false, 
-            error: 'Acceso denegado. Se requieren permisos de Administrador para realizar esta acción (RN-34 / RN-35).' 
-        });
+    if (!esRolAdmin(req.usuario?.ROL)) {
+        res.status(403).json({ exito: false, error: 'Acceso denegado. Se requieren permisos de Administrador para realizar esta acción (RN-34 / RN-35).' });
         return false;
-    }
-
-    const usuario = obtenerUsuarioSolicitante(req);
-    if (usuario) {
-        try {
-            const userRes = await pool.query('SELECT ROL AS "ROL" FROM USUARIOS WHERE USERNAME = $1', [usuario]);
-            if (userRes.rows.length > 0) {
-                const rolDB = userRes.rows[0].ROL;
-                if (rolDB && rolDB.toLowerCase() !== 'admin' && rolDB.toLowerCase() !== 'administrador') {
-                    res.status(403).json({ 
-                        exito: false, 
-                        error: 'Acceso denegado. Se requieren permisos de Administrador para realizar esta acción (RN-34 / RN-35).' 
-                    });
-                    return false;
-                }
-            }
-        } catch (e) {
-            console.error('Error al verificar permisos:', e.message);
-        }
     }
     return true;
 }
@@ -862,11 +819,11 @@ app.post('/api/empleados', async (req, res) => {
 
         let sueldoFinal = 0.00;
         if (sue_emp !== undefined && sue_emp !== null && sue_emp !== '') {
-            const numSueldo = parseFloat(sue_emp);
+            const numSueldo = aNumero(sue_emp);
             if (isNaN(numSueldo) || numSueldo < 0) {
                 return res.status(400).json({
                     exito: false,
-                    error: 'El sueldo del empleado debe ser mayor o igual a 0 y no puede ser negativo.'
+                    error: 'El sueldo del empleado solo acepta valores numéricos mayores o iguales a 0 (RN-16).'
                 });
             }
             if (numSueldo > MAX_MONTO_PERMITIDO) {
@@ -950,52 +907,10 @@ app.post('/api/empleados', async (req, res) => {
     }
 });
 
-// Validaciones y sanitización con express-validator para Catálogo de Servicios (CU-41 / V-01 / V-07)
-const validacionesCatalogoServicio = [
-    body('nom_serv')
-        .optional()
-        .trim()
-        .custom((valor) => {
-            if (valor && contieneSqlOHtml(valor)) {
-                throw new Error('El nombre del servicio contiene instrucciones SQL o etiquetas HTML no permitidas (V-01 / V-07).');
-            }
-            return true;
-        })
-        .escape(),
-    body('desc_serv')
-        .optional()
-        .trim()
-        .custom((valor) => {
-            if (valor && contieneSqlOHtml(valor)) {
-                throw new Error('La descripción del servicio contiene instrucciones SQL o etiquetas HTML no permitidas (V-01 / V-07).');
-            }
-            return true;
-        })
-        .escape(),
-    body('costo_est')
-        .optional()
-        .custom((valor) => {
-            if (valor !== undefined && valor !== null && valor !== '') {
-                if (contieneSqlOHtml(String(valor))) {
-                    throw new Error('El costo del servicio contiene caracteres o instrucciones no permitidas (V-01 / V-07).');
-                }
-            }
-            return true;
-        })
-];
-
 // Catálogo de Servicios (CU-14 / CU-40 / CU-41 / RN-12 / RN-16 / RN-33 / RN-34 / RN-35 / V-01 / V-07)
-app.post('/api/catalogo-servicios', validacionesCatalogoServicio, async (req, res) => {
+app.post('/api/catalogo-servicios', async (req, res) => {
     let id_cat = null;
     try {
-        const errors = validationResult(req);
-        if (!errors.isEmpty()) {
-            return res.status(400).json({ 
-                exito: false, 
-                error: errors.array()[0].msg 
-            });
-        }
-
         const tienePermiso = await verificarAccesoAdmin(req, res);
         if (!tienePermiso) return;
 
@@ -1011,30 +926,14 @@ app.post('/api/catalogo-servicios', validacionesCatalogoServicio, async (req, re
 
         const nombreLimpio = nom_serv.trim();
 
-        if (contieneSqlOHtml(nombreLimpio)) {
-            return res.status(400).json({ 
-                exito: false, 
-                error: 'El nombre del servicio contiene caracteres o instrucciones no permitidas (V-01 / V-07).' 
-            });
-        }
-
-        if (desc_serv && contieneSqlOHtml(String(desc_serv))) {
-            return res.status(400).json({ 
-                exito: false, 
-                error: 'La descripción del servicio contiene caracteres o instrucciones no permitidas (V-01 / V-07).' 
-            });
-        }
-
         const costoEntrada = costo_est !== undefined ? costo_est : (req.body?.costo !== undefined ? req.body?.costo : req.body?.COSTO_EST);
         let costoFinal = 0;
         if (costoEntrada !== undefined && costoEntrada !== null && String(costoEntrada).trim() !== '') {
-            const numCosto = typeof costoEntrada === 'number'
-                ? costoEntrada
-                : parseFloat(costoEntrada);
+            const numCosto = aNumero(costoEntrada);
             if (isNaN(numCosto) || numCosto < 0) {
                 return res.status(400).json({ 
                     exito: false, 
-                    error: 'El costo estándar debe ser un número mayor o igual a 0 y no puede ser negativo (RN-33).' 
+                    error: 'El costo estándar solo acepta valores numéricos mayores o iguales a 0 (RN-16 / RN-33).' 
                 });
             }
             if (numCosto > MAX_MONTO_PERMITIDO) {
@@ -1044,6 +943,10 @@ app.post('/api/catalogo-servicios', validacionesCatalogoServicio, async (req, re
                 });
             }
             costoFinal = Math.round((numCosto + Number.EPSILON) * 100) / 100;
+        }
+
+        if (nombreLimpio.length > 150) {
+            return res.status(400).json({ exito: false, error: 'El nombre del servicio no puede exceder los 150 caracteres (RN-19).' });
         }
 
         const descLimpia = desc_serv && typeof desc_serv === 'string' && desc_serv.trim() ? desc_serv.trim() : null;
@@ -1086,11 +989,11 @@ app.post('/api/productos', async (req, res) => {
 
         let precioFinal = 0;
         if (prec_pro !== undefined && prec_pro !== null && String(prec_pro).trim() !== '') {
-            const numPrecio = parseFloat(prec_pro);
+            const numPrecio = aNumero(prec_pro);
             if (isNaN(numPrecio) || numPrecio < 0) {
                 return res.status(400).json({
                     exito: false,
-                    error: 'El precio del producto debe ser mayor o igual a 0 y no puede ser negativo (RN-16).'
+                    error: 'El precio del producto solo acepta valores numéricos mayores o iguales a 0 (RN-16).'
                 });
             }
             if (numPrecio > MAX_MONTO_PERMITIDO) {
@@ -1110,7 +1013,7 @@ app.post('/api/productos', async (req, res) => {
 
         let stockFinal = 0;
         if (stock_pro !== undefined && stock_pro !== null && String(stock_pro).trim() !== '') {
-            const numStock = Number(stock_pro);
+            const numStock = aNumero(stock_pro);
             if (isNaN(numStock) || !Number.isInteger(numStock) || numStock < 0) {
                 return res.status(400).json({
                     exito: false,
@@ -1151,123 +1054,35 @@ app.post('/api/productos', async (req, res) => {
     }
 });
 
-// Validaciones y sanitización con express-validator para plantas (CU-25 / V-01 / V-07)
-const validacionesPlanta = [
-    body('cientifico')
-        .trim()
-        .notEmpty().withMessage('El nombre científico de la planta es obligatorio.')
-        .custom((valor) => {
-            if (!esNombreValido(valor)) {
-                throw new Error('El nombre científico debe tener al menos 2 caracteres y contener un mínimo de 2 letras (E15).');
-            }
-            if (contieneSqlOHtml(valor)) {
-                throw new Error('El nombre científico contiene instrucciones SQL o etiquetas HTML no permitidas.');
-            }
-            return true;
-        })
-        .escape(),
-    body('comun')
-        .trim()
-        .notEmpty().withMessage('El nombre común de la planta es obligatorio.')
-        .custom((valor) => {
-            if (!esNombreValido(valor)) {
-                throw new Error('El nombre común debe tener al menos 2 caracteres y contener un mínimo de 2 letras (E15).');
-            }
-            if (contieneSqlOHtml(valor)) {
-                throw new Error('El nombre común contiene instrucciones SQL o etiquetas HTML no permitidas.');
-            }
-            return true;
-        })
-        .escape(),
-    body('proveedor')
-        .trim()
-        .notEmpty().withMessage('El proveedor es obligatorio.')
-        .custom((valor) => {
-            if (contieneSqlOHtml(valor)) {
-                throw new Error('El proveedor seleccionado contiene caracteres no permitidos.');
-            }
-            return true;
-        })
-        .escape(),
-    body('tipo')
-        .optional()
-        .trim()
-        .custom((valor) => {
-            if (valor && contieneSqlOHtml(valor)) {
-                throw new Error('El tipo de planta contiene instrucciones SQL o etiquetas HTML no permitidas.');
-            }
-            return true;
-        })
-        .escape(),
-    body('stock')
-        .optional({ nullable: true, checkFalsy: false })
-        .custom((valor) => {
-            if (valor === undefined || valor === null || valor === '') {
-                return true;
-            }
-            if (contieneSqlOHtml(String(valor))) {
-                throw new Error('El stock de la planta contiene caracteres no permitidos.');
-            }
-            const n = Number(valor);
-            if (isNaN(n) || !Number.isInteger(n) || n < 0) {
-                throw new Error('El stock de la planta debe ser un número entero mayor o igual a 0 (RN-17).');
-            }
-            return true;
-        }),
-    body('precio')
-        .optional({ nullable: true, checkFalsy: false })
-        .custom((valor) => {
-            if (valor === undefined || valor === null || valor === '') {
-                return true;
-            }
-            if (contieneSqlOHtml(String(valor))) {
-                throw new Error('El precio de la planta contiene caracteres no permitidos.');
-            }
-            const n = parseFloat(valor);
-            if (isNaN(n) || n < 0) {
-                throw new Error('El precio de la planta debe ser mayor o igual a 0 (RN-16).');
-            }
-            if (n > MAX_MONTO_PERMITIDO) {
-                throw new Error('El precio de la planta excede el límite permitido (máximo 99,999,999.99).');
-            }
-            return true;
-        })
-];
-
 // Plantas (CU-23 / CU-24 / CU-25 / RN-12 / RN-16 / RN-17 / RN-31 / CP-12 / V-01 / V-07)
-app.post('/api/plantas', validacionesPlanta, async (req, res) => {
+app.post('/api/plantas', async (req, res) => {
     let id_planta = null;
     try {
-        const errors = validationResult(req);
-        if (!errors.isEmpty()) {
-            return res.status(400).json({ 
-                exito: false, 
-                error: errors.array()[0].msg 
-            });
-        }
-
         const { tipo, cientifico, comun, tamano, stock, precio, proveedor } = req.body || {};
 
-        if (!cientifico || typeof cientifico !== 'string' || !cientifico.trim() || !esNombreValido(cientifico) || contieneSqlOHtml(cientifico)) {
+        if (!cientifico || typeof cientifico !== 'string' || !cientifico.trim() || !esNombreValido(cientifico)) {
             return res.status(400).json({ exito: false, error: 'El nombre científico debe tener al menos 2 caracteres y contener un mínimo de 2 letras (E15).' });
         }
 
-        if (!comun || typeof comun !== 'string' || !comun.trim() || !esNombreValido(comun) || contieneSqlOHtml(comun)) {
+        if (!comun || typeof comun !== 'string' || !comun.trim() || !esNombreValido(comun)) {
             return res.status(400).json({ exito: false, error: 'El nombre común debe tener al menos 2 caracteres y contener un mínimo de 2 letras (E15).' });
         }
 
-        if (!proveedor || typeof proveedor !== 'string' || !proveedor.trim() || contieneSqlOHtml(proveedor)) {
-            return res.status(400).json({ exito: false, error: 'El proveedor seleccionado es inválido o contiene caracteres no permitidos.' });
+        if (!proveedor || typeof proveedor !== 'string' || !proveedor.trim()) {
+            return res.status(400).json({ exito: false, error: 'El proveedor es obligatorio.' });
         }
 
         const cientificoLimpio = cientifico.trim();
         const comunLimpio = comun.trim();
         const tipoFinal = tipo && typeof tipo === 'string' && tipo.trim() ? tipo.trim() : null;
-        const tamanoFinal = (tamano !== undefined && tamano !== null && tamano !== '') ? parseFloat(tamano) : null;
+        const tamanoFinal = (tamano !== undefined && tamano !== null && String(tamano).trim() !== '') ? aNumero(tamano) : null;
+        if (tamanoFinal !== null && !(tamanoFinal >= 0)) {
+            return res.status(400).json({ exito: false, error: 'El tamaño de la planta solo acepta valores numéricos mayores o iguales a 0.' });
+        }
 
         let stockFinal = 0;
         if (stock !== undefined && stock !== null && String(stock).trim() !== '') {
-            const numStock = Number(stock);
+            const numStock = aNumero(stock);
             if (isNaN(numStock) || !Number.isInteger(numStock) || numStock < 0) {
                 return res.status(400).json({
                     exito: false,
@@ -1279,11 +1094,11 @@ app.post('/api/plantas', validacionesPlanta, async (req, res) => {
 
         let precioFinal = 0;
         if (precio !== undefined && precio !== null && String(precio).trim() !== '') {
-            const numPrecio = parseFloat(precio);
+            const numPrecio = aNumero(precio);
             if (isNaN(numPrecio) || numPrecio < 0) {
                 return res.status(400).json({
                     exito: false,
-                    error: 'El precio de la planta debe ser un número mayor o igual a 0 (RN-16).'
+                    error: 'El precio de la planta solo acepta valores numéricos mayores o iguales a 0 (RN-16).'
                 });
             }
             if (numPrecio > MAX_MONTO_PERMITIDO) {
@@ -1365,81 +1180,10 @@ function normalizarFechaSQL(valor) {
     return null;
 }
 
-// Validaciones y sanitización con express-validator para servicios (CU-25 / CU-36 / V-01 / V-07)
-const validacionesServicio = [
-    body('trabajo')
-        .optional()
-        .trim()
-        .custom((valor) => {
-            if (valor && contieneSqlOHtml(valor)) {
-                throw new Error('El trabajo realizado contiene instrucciones SQL o etiquetas HTML no permitidas (V-01 / V-07).');
-            }
-            return true;
-        })
-        .escape(),
-    body('trab_real')
-        .optional()
-        .trim()
-        .custom((valor) => {
-            if (valor && contieneSqlOHtml(valor)) {
-                throw new Error('El trabajo realizado contiene instrucciones SQL o etiquetas HTML no permitidas (V-01 / V-07).');
-            }
-            return true;
-        })
-        .escape(),
-    body('id_cli')
-        .optional()
-        .trim()
-        .custom((valor) => {
-            if (valor && contieneSqlOHtml(valor)) {
-                throw new Error('El cliente seleccionado contiene caracteres no permitidos (V-01 / V-07).');
-            }
-            return true;
-        })
-        .escape(),
-    body('id_emp')
-        .optional()
-        .trim()
-        .custom((valor) => {
-            if (valor && contieneSqlOHtml(valor)) {
-                throw new Error('El empleado seleccionado contiene caracteres no permitidos (V-01 / V-07).');
-            }
-            return true;
-        })
-        .escape(),
-    body('fecha_ejec')
-        .optional()
-        .trim()
-        .custom((valor) => {
-            if (valor && contieneSqlOHtml(valor)) {
-                throw new Error('La fecha contiene instrucciones SQL o etiquetas HTML no permitidas (V-01 / V-07).');
-            }
-            return true;
-        }),
-    body('costo')
-        .optional()
-        .custom((valor) => {
-            if (valor !== undefined && valor !== null && valor !== '') {
-                if (contieneSqlOHtml(String(valor))) {
-                    throw new Error('El costo del servicio contiene caracteres no permitidos (V-01 / V-07).');
-                }
-            }
-            return true;
-        })
-];
-
 // Servicios (CU-13 / CU-32 / CU-33 / CU-35 / CU-36 / CP-19 / V-01 / V-07 / RN-16 / RN-19 / RN-33)
-app.post('/api/servicios', validacionesServicio, async (req, res) => {
+app.post('/api/servicios', async (req, res) => {
     let id_servicio = null;
     try {
-        const errors = validationResult(req);
-        if (!errors.isEmpty()) {
-            return res.status(400).json({ 
-                exito: false, 
-                error: errors.array()[0].msg 
-            });
-        }
-
         const rolSolicitante = obtenerRolSolicitante(req);
         if (rolSolicitante) {
             const rolNorm = rolSolicitante.toLowerCase();
@@ -1462,13 +1206,6 @@ app.post('/api/servicios', validacionesServicio, async (req, res) => {
             });
         }
 
-        if (contieneSqlOHtml(trabajoEntrada)) {
-            return res.status(400).json({ 
-                exito: false, 
-                error: 'El trabajo realizado contiene instrucciones SQL o etiquetas HTML no permitidas (V-01 / V-07).' 
-            });
-        }
-
         const trabajoLimpio = trabajoEntrada.trim();
 
         if (trabajoLimpio.length > 200) {
@@ -1479,29 +1216,9 @@ app.post('/api/servicios', validacionesServicio, async (req, res) => {
         }
 
         const idCliEntrada = id_cli || req.body?.id_cliente || req.body?.ID_CLI;
-        if (idCliEntrada && contieneSqlOHtml(String(idCliEntrada))) {
-            return res.status(400).json({ 
-                exito: false, 
-                error: 'El cliente seleccionado contiene caracteres o instrucciones no permitidas (V-01 / V-07).' 
-            });
-        }
-
         const idEmpEntrada = id_emp || req.body?.id_empleado || req.body?.ID_EMP;
-        if (idEmpEntrada && contieneSqlOHtml(String(idEmpEntrada))) {
-            return res.status(400).json({ 
-                exito: false, 
-                error: 'El empleado seleccionado contiene caracteres o instrucciones no permitidas (V-01 / V-07).' 
-            });
-        }
 
         const fechaEntrada = fecha_ejec || fecha || req.body?.FECHA_EJEC;
-        if (fechaEntrada && contieneSqlOHtml(String(fechaEntrada))) {
-            return res.status(400).json({ 
-                exito: false, 
-                error: 'La fecha contiene instrucciones SQL o etiquetas HTML no permitidas (V-01 / V-07).' 
-            });
-        }
-
         let fechaNormalizada;
         if (fechaEntrada !== undefined && fechaEntrada !== null && String(fechaEntrada).trim() !== '') {
             const fechaStr = String(fechaEntrada).trim();
@@ -1519,19 +1236,17 @@ app.post('/api/servicios', validacionesServicio, async (req, res) => {
                 });
             }
         } else {
-            fechaNormalizada = new Date().toISOString().split('T')[0];
+            return res.status(400).json({ exito: false, error: 'La fecha del servicio es obligatoria y debe ser una fecha existente.' });
         }
 
         const costoEntrada = costo !== undefined ? costo : (costo_serv !== undefined ? costo_serv : req.body?.costo_est);
         let costoFinal = 0;
         if (costoEntrada !== undefined && costoEntrada !== null && String(costoEntrada).trim() !== '') {
-            const numCosto = typeof costoEntrada === 'number'
-                ? costoEntrada
-                : parseFloat(String(costoEntrada).replace(/[^0-9.-]/g, ''));
+            const numCosto = aNumero(costoEntrada);
             if (isNaN(numCosto) || numCosto < 0) {
                 return res.status(400).json({ 
                     exito: false, 
-                    error: 'El costo del servicio debe ser un número mayor o igual a 0 y no puede ser negativo (RN-33).' 
+                    error: 'El costo del servicio solo acepta valores numéricos mayores o iguales a 0 (RN-16).' 
                 });
             }
             if (numCosto > MAX_MONTO_PERMITIDO) {
@@ -1673,7 +1388,7 @@ app.post('/api/pedidos', async (req, res) => {
         }
 
         if (idProLimpio) {
-            const cantNum = Number(num_can);
+            const cantNum = aNumero(num_can);
             if (num_can === undefined || num_can === null || String(num_can).trim() === '' || isNaN(cantNum) || !Number.isInteger(cantNum) || cantNum <= 0) {
                 return res.status(400).json({
                     exito: false,
@@ -1698,7 +1413,7 @@ app.post('/api/pedidos', async (req, res) => {
         }
 
         if (idPlantaLimpio) {
-            const cantPlantNum = Number(num_can_plant);
+            const cantPlantNum = aNumero(num_can_plant);
             if (num_can_plant === undefined || num_can_plant === null || String(num_can_plant).trim() === '' || isNaN(cantPlantNum) || !Number.isInteger(cantPlantNum) || cantPlantNum <= 0) {
                 return res.status(400).json({
                     exito: false,
@@ -1785,9 +1500,10 @@ app.post('/api/pedidos', async (req, res) => {
             }
         }
 
-        const totalFinal = (tot_pedido !== undefined && tot_pedido !== null && parseFloat(tot_pedido) > 0) 
-            ? parseFloat(tot_pedido) 
-            : totalCalculado;
+        if (tot_pedido !== undefined && tot_pedido !== null && String(tot_pedido).trim() !== '' && !(aNumero(tot_pedido) >= 0)) {
+            return res.status(400).json({ exito: false, error: 'El total del pedido solo acepta valores numéricos mayores o iguales a 0 (RN-16).' });
+        }
+        const totalFinal = Math.round((totalCalculado + Number.EPSILON) * 100) / 100;
 
         if (totalFinal > MAX_MONTO_PERMITIDO) {
             return res.status(400).json({
@@ -1895,7 +1611,7 @@ app.post('/api/ventas', async (req, res) => {
                 return res.status(400).json({ exito: false, error: `El producto seleccionado (${id_producto.trim()}) no existe en el sistema.` });
             }
 
-            const cantProdNum = Number(cant_producto);
+            const cantProdNum = aNumero(cant_producto);
             if (cant_producto !== undefined && cant_producto !== null && (isNaN(cantProdNum) || !Number.isInteger(cantProdNum) || cantProdNum <= 0)) {
                 return res.status(400).json({
                     exito: false,
@@ -1929,7 +1645,7 @@ app.post('/api/ventas', async (req, res) => {
                 return res.status(400).json({ exito: false, error: `La planta seleccionada (${id_planta.trim()}) no existe en el sistema.` });
             }
 
-            const cantPlantNum = Number(cant_planta);
+            const cantPlantNum = aNumero(cant_planta);
             if (cant_planta !== undefined && cant_planta !== null && (isNaN(cantPlantNum) || !Number.isInteger(cantPlantNum) || cantPlantNum <= 0)) {
                 return res.status(400).json({
                     exito: false,
@@ -1969,12 +1685,12 @@ app.post('/api/ventas', async (req, res) => {
             return res.status(400).json({ exito: false, error: 'El total de la venta es obligatorio.' });
         }
         const totalRaw = String(total).trim();
-        if (isNaN(Number(totalRaw))) {
+        if (isNaN(aNumero(totalRaw))) {
             return res.status(400).json({ exito: false, error: 'El total de la venta debe ser un valor numérico válido.' });
         }
 
         const saldoRaw = saldo !== undefined && saldo !== null ? String(saldo).trim() : '0';
-        if (saldoRaw !== '' && isNaN(Number(saldoRaw))) {
+        if (saldoRaw !== '' && isNaN(aNumero(saldoRaw))) {
             return res.status(400).json({ exito: false, error: 'El saldo pendiente debe ser un valor numérico válido.' });
         }
 
@@ -2100,22 +1816,6 @@ app.post('/api/ventas', async (req, res) => {
                 }
             }
 
-            // Descontar inventario de producto vendido (E37)
-            if (cantProdFinal > 0 && id_producto && id_producto.trim()) {
-                await pool.query(
-                    'UPDATE PRODUCTOS SET STOCK_PRO = GREATEST(COALESCE(STOCK_PRO, 0) - $1, 0) WHERE TRIM(ID_PRO) = TRIM($2)',
-                    [cantProdFinal, id_producto.trim()]
-                );
-            }
-
-            // Descontar inventario de planta vendida (E37)
-            if (cantPlantFinal > 0 && id_planta && id_planta.trim()) {
-                await pool.query(
-                    'UPDATE PLANTAS SET STOCK_PLANT = GREATEST(COALESCE(STOCK_PLANT, 0) - $1, 0) WHERE TRIM(ID_PLANTA) = TRIM($2)',
-                    [cantPlantFinal, id_planta.trim()]
-                );
-            }
-            
             return { 
                 exito: true, 
                 mensaje: 'Venta registrada exitosamente',
@@ -2368,13 +2068,6 @@ app.post('/api/usuarios', async (req, res) => {
             return res.status(400).json({ exito: false, error: 'El nombre de usuario es obligatorio, debe tener al menos 2 caracteres y contener un mínimo de 2 letras (E15).' });
         }
 
-        // El nombre de usuario no puede contener espacios en blanco (E27)
-        if (/\s/.test(username)) {
-            return res.status(400).json({
-                exito: false,
-                error: 'El nombre de usuario no puede contener espacios (E27).'
-            });
-        }
 
         usernameLimpio = username.trim();
 
@@ -2529,6 +2222,12 @@ app.post('/api/usuarios', async (req, res) => {
     }
 });
 
+function normalizarEstado(valor) {
+    const v = String(valor ?? '').trim().toLowerCase();
+    if (v === 'activo') return 'Activo';
+    return ['inactivo', 'deshabilitado', 'desactivado'].includes(v) ? 'Inactivo' : null;
+}
+
 // Actualizar Estado de Usuario (Activo / Inactivo) (CU-18 / RN-34 / RN-35)
 app.put('/api/usuarios/:id/estado', async (req, res) => {
     try {
@@ -2536,7 +2235,10 @@ app.put('/api/usuarios/:id/estado', async (req, res) => {
         if (!tienePermiso) return;
 
         const idUsuario = req.params.id;
-        const { estado } = req.body;
+        const estado = normalizarEstado(req.body?.estado);
+        if (!estado) {
+            return res.status(400).json({ exito: false, error: 'El estado debe ser Activo o Inactivo (RN-11).' });
+        }
 
         const anteriorRes = await pool.query('SELECT ESTADO FROM USUARIOS WHERE ID_USUARIO = $1 OR USERNAME = $1', [idUsuario]);
         const estadoPrevio = anteriorRes.rows[0]?.ESTADO || 'Activo';
@@ -2603,13 +2305,6 @@ app.put('/api/usuarios/:id', async (req, res) => {
                 return res.status(400).json({ exito: false, error: 'El nombre de usuario no puede estar vacío, debe tener al menos 2 caracteres y contener un mínimo de 2 letras (E15).' });
             }
 
-            // El nombre de usuario no puede contener espacios en blanco (E27)
-            if (/\s/.test(usernameVal)) {
-                return res.status(400).json({
-                    exito: false,
-                    error: 'El nombre de usuario no puede contener espacios (E27).'
-                });
-            }
 
             usernameLimpio = usernameVal.trim();
 
@@ -2663,6 +2358,10 @@ app.put('/api/usuarios/:id', async (req, res) => {
             }
         }
 
+        if (estadoVal !== undefined && estadoVal !== null && String(estadoVal).trim() !== '' && !normalizarEstado(estadoVal)) {
+            return res.status(400).json({ exito: false, error: 'El estado debe ser Activo o Inactivo (RN-11).' });
+        }
+
         let updates = [];
         let values = [];
         let paramIdx = 1;
@@ -2698,7 +2397,7 @@ app.put('/api/usuarios/:id', async (req, res) => {
         }
         if (estadoVal !== undefined && estadoVal && typeof estadoVal === 'string' && estadoVal.trim()) {
             updates.push(`ESTADO = $${paramIdx++}`);
-            values.push(estadoVal.trim());
+            values.push(normalizarEstado(estadoVal));
         }
 
         if (updates.length === 0) return res.json({ exito: true, mensaje: 'Sin cambios para actualizar.' });
@@ -2817,7 +2516,7 @@ app.put('/api/clientes/:id', async (req, res) => {
             values.push(nom_cli_val.trim());
         }
         if (dir_cli_val !== undefined) {
-            const dirLimpio = dir_cli_val && String(dir_cli_val).trim() ? sanitizarSqlYHtml(dir_cli_val) : null;
+            const dirLimpio = dir_cli_val && String(dir_cli_val).trim() ? String(dir_cli_val) : null;
             updates.push(`DIR_CLI = $${paramIdx++}`);
             values.push(dirLimpio && dirLimpio.trim() ? dirLimpio.trim() : null);
         }
@@ -2831,12 +2530,12 @@ app.put('/api/clientes/:id', async (req, res) => {
             values.push(cor_cli_val && String(cor_cli_val).trim() ? String(cor_cli_val).trim() : null);
         }
         if (com_cli_val !== undefined) {
-            const comLimpio = com_cli_val && String(com_cli_val).trim() ? sanitizarSqlYHtml(com_cli_val) : null;
+            const comLimpio = com_cli_val && String(com_cli_val).trim() ? String(com_cli_val) : null;
             updates.push(`COM_CLI = $${paramIdx++}`);
             values.push(comLimpio && comLimpio.trim() ? comLimpio.trim() : null);
         }
         if (pref_cli_val !== undefined) {
-            const prefLimpio = pref_cli_val && String(pref_cli_val).trim() ? sanitizarSqlYHtml(pref_cli_val) : null;
+            const prefLimpio = pref_cli_val && String(pref_cli_val).trim() ? String(pref_cli_val) : null;
             updates.push(`PREF_CLI = $${paramIdx++}`);
             values.push(prefLimpio && prefLimpio.trim() ? prefLimpio.trim() : null);
         }
@@ -3090,13 +2789,13 @@ app.put('/api/empleados/:id', async (req, res) => {
         if (sue_emp_val !== undefined) {
             if (sue_emp_val !== null && String(sue_emp_val).trim() !== '') {
                 const rawStr = String(sue_emp_val).trim();
-                if (isNaN(Number(rawStr))) {
+                if (isNaN(aNumero(rawStr))) {
                     return res.status(400).json({
                         exito: false,
                         error: 'El sueldo del empleado debe ser un valor numérico válido.'
                     });
                 }
-                const numSueldo = Number(rawStr);
+                const numSueldo = aNumero(rawStr);
                 if (numSueldo < 0) {
                     return res.status(400).json({
                         exito: false,
@@ -3175,11 +2874,11 @@ app.put('/api/productos/:id', async (req, res) => {
         }
 
         if (prec_val !== undefined && prec_val !== null && String(prec_val).trim() !== '') {
-            const numPrecio = typeof prec_val === 'number' ? prec_val : parseFloat(String(prec_val).trim());
+            const numPrecio = aNumero(prec_val);
             if (isNaN(numPrecio) || numPrecio < 0) {
                 return res.status(400).json({
                     exito: false,
-                    error: 'El precio del producto debe ser mayor o igual a 0 y no puede ser negativo (RN-16).'
+                    error: 'El precio del producto solo acepta valores numéricos mayores o iguales a 0 (RN-16).'
                 });
             }
             if (numPrecio > MAX_MONTO_PERMITIDO) {
@@ -3191,7 +2890,7 @@ app.put('/api/productos/:id', async (req, res) => {
         }
 
         if (stock_val !== undefined && stock_val !== null && String(stock_val).trim() !== '') {
-            const numStock = typeof stock_val === 'number' ? stock_val : Number(String(stock_val).trim());
+            const numStock = aNumero(stock_val);
             if (isNaN(numStock) || !Number.isInteger(numStock) || numStock < 0) {
                 return res.status(400).json({
                     exito: false,
@@ -3227,12 +2926,12 @@ app.put('/api/productos/:id', async (req, res) => {
             values.push(tip_val && String(tip_val).trim() ? String(tip_val).trim() : null);
         }
         if (prec_val !== undefined) {
-            const numPrec = typeof prec_val === 'number' ? prec_val : parseFloat(String(prec_val).trim());
+            const numPrec = String(prec_val ?? '').trim() === '' ? 0 : aNumero(prec_val);
             updates.push(`PREC_PRO = $${paramIdx++}`);
             values.push(numPrec);
         }
         if (stock_val !== undefined) {
-            const numStk = typeof stock_val === 'number' ? stock_val : parseInt(String(stock_val).trim(), 10);
+            const numStk = String(stock_val ?? '').trim() === '' ? 0 : aNumero(stock_val);
             updates.push(`STOCK_PRO = $${paramIdx++}`);
             values.push(numStk);
         }
@@ -3307,7 +3006,7 @@ app.put('/api/plantas/:id', async (req, res) => {
         }
 
         if (stock_val !== undefined && stock_val !== null && String(stock_val).trim() !== '') {
-            const numStock = typeof stock_val === 'number' ? stock_val : Number(String(stock_val).trim());
+            const numStock = aNumero(stock_val);
             if (isNaN(numStock) || !Number.isInteger(numStock) || numStock < 0) {
                 return res.status(400).json({
                     exito: false,
@@ -3317,7 +3016,7 @@ app.put('/api/plantas/:id', async (req, res) => {
         }
 
         if (prec_val !== undefined && prec_val !== null && String(prec_val).trim() !== '') {
-            const numPrecio = typeof prec_val === 'number' ? prec_val : parseFloat(String(prec_val).trim());
+            const numPrecio = aNumero(prec_val);
             if (isNaN(numPrecio) || numPrecio < 0) {
                 return res.status(400).json({
                     exito: false,
@@ -3348,17 +3047,20 @@ app.put('/api/plantas/:id', async (req, res) => {
             updates.push(`TIP_PLANTA = $${paramIdx++}`);
             values.push(tip_val && String(tip_val).trim() ? String(tip_val).trim() : null);
         }
+        if (tam_val !== undefined && tam_val !== null && String(tam_val).trim() !== '' && !(aNumero(tam_val) >= 0)) {
+            return res.status(400).json({ exito: false, error: 'El tamaño de la planta solo acepta valores numéricos mayores o iguales a 0.' });
+        }
         if (tam_val !== undefined) {
             updates.push(`TAM_PLANT = $${paramIdx++}`);
             values.push(tam_val && String(tam_val).trim() ? String(tam_val).trim() : null);
         }
         if (stock_val !== undefined) {
-            const numStk = typeof stock_val === 'number' ? stock_val : parseInt(String(stock_val).trim(), 10);
+            const numStk = String(stock_val ?? '').trim() === '' ? 0 : aNumero(stock_val);
             updates.push(`STOCK_PLANT = $${paramIdx++}`);
             values.push(numStk);
         }
         if (prec_val !== undefined) {
-            const numPrec = typeof prec_val === 'number' ? prec_val : parseFloat(String(prec_val).trim());
+            const numPrec = String(prec_val ?? '').trim() === '' ? 0 : aNumero(prec_val);
             updates.push(`PREC_PLANTA = $${paramIdx++}`);
             values.push(numPrec);
         }
@@ -3399,7 +3101,7 @@ app.put('/api/actualizar', async (req, res) => {
                 if (key.toUpperCase() === 'PREC_PRO' || key.toLowerCase() === 'prec_pro' || key.toLowerCase() === 'precio') {
                     const rawPrecio = campos[key];
                     if (rawPrecio !== undefined && rawPrecio !== null && String(rawPrecio).trim() !== '') {
-                        const numPrecio = typeof rawPrecio === 'number' ? rawPrecio : parseFloat(String(rawPrecio).trim());
+                        const numPrecio = aNumero(rawPrecio);
                         if (isNaN(numPrecio) || numPrecio < 0) {
                             return res.status(400).json({
                                 exito: false,
@@ -3417,7 +3119,7 @@ app.put('/api/actualizar', async (req, res) => {
                 if (key.toUpperCase() === 'PREC_PLANTA' || key.toLowerCase() === 'prec_planta') {
                     const rawPrecio = campos[key];
                     if (rawPrecio !== undefined && rawPrecio !== null && String(rawPrecio).trim() !== '') {
-                        const numPrecio = typeof rawPrecio === 'number' ? rawPrecio : parseFloat(String(rawPrecio).trim());
+                        const numPrecio = aNumero(rawPrecio);
                         if (isNaN(numPrecio) || numPrecio < 0) {
                             return res.status(400).json({
                                 exito: false,
@@ -3435,7 +3137,7 @@ app.put('/api/actualizar', async (req, res) => {
                 if (key.toUpperCase() === 'STOCK_PLANT' || key.toLowerCase() === 'stock_plant' || (tabla.toUpperCase() === 'PLANTAS' && (key.toLowerCase() === 'stock' || key.toUpperCase() === 'STOCK'))) {
                     const rawStock = campos[key];
                     if (rawStock !== undefined && rawStock !== null && String(rawStock).trim() !== '') {
-                        const numStock = typeof rawStock === 'number' ? rawStock : Number(String(rawStock).trim());
+                        const numStock = aNumero(rawStock);
                         if (isNaN(numStock) || !Number.isInteger(numStock) || numStock < 0) {
                             return res.status(400).json({
                                 exito: false,
@@ -3453,7 +3155,7 @@ app.put('/api/actualizar', async (req, res) => {
                 if (key.toUpperCase() === 'STOCK_PRO' || key.toLowerCase() === 'stock_pro' || (tabla.toUpperCase() === 'PRODUCTOS' && (key.toLowerCase() === 'stock' || key.toUpperCase() === 'STOCK'))) {
                     const rawStock = campos[key];
                     if (rawStock !== undefined && rawStock !== null && String(rawStock).trim() !== '') {
-                        const numStock = typeof rawStock === 'number' ? rawStock : Number(String(rawStock).trim());
+                        const numStock = aNumero(rawStock);
                         if (isNaN(numStock) || !Number.isInteger(numStock) || numStock < 0) {
                             return res.status(400).json({
                                 exito: false,
@@ -3471,7 +3173,7 @@ app.put('/api/actualizar', async (req, res) => {
                 if (key.toUpperCase() === 'NUM_CAN' || key.toLowerCase() === 'num_can') {
                     const rawCan = campos[key];
                     if (rawCan !== undefined && rawCan !== null && String(rawCan).trim() !== '') {
-                        const numCan = typeof rawCan === 'number' ? rawCan : Number(String(rawCan).trim());
+                        const numCan = aNumero(rawCan);
                         if (isNaN(numCan) || !Number.isInteger(numCan) || numCan <= 0) {
                             return res.status(400).json({
                                 exito: false,
@@ -3483,7 +3185,7 @@ app.put('/api/actualizar', async (req, res) => {
                 if (key.toUpperCase() === 'NUM_CAN_PLANT' || key.toLowerCase() === 'num_can_plant') {
                     const rawCan = campos[key];
                     if (rawCan !== undefined && rawCan !== null && String(rawCan).trim() !== '') {
-                        const numCan = typeof rawCan === 'number' ? rawCan : Number(String(rawCan).trim());
+                        const numCan = aNumero(rawCan);
                         if (isNaN(numCan) || !Number.isInteger(numCan) || numCan <= 0) {
                             return res.status(400).json({
                                 exito: false,
@@ -3501,7 +3203,7 @@ app.put('/api/actualizar', async (req, res) => {
                 if (key.toUpperCase() === 'TOT_PAGO' || key.toLowerCase() === 'tot_pago' || key.toLowerCase() === 'total') {
                     const rawTotal = campos[key];
                     if (rawTotal !== undefined && rawTotal !== null && String(rawTotal).trim() !== '') {
-                        const numTotal = typeof rawTotal === 'number' ? rawTotal : parseFloat(String(rawTotal).trim());
+                        const numTotal = aNumero(rawTotal);
                         if (isNaN(numTotal) || numTotal <= 0) {
                             return res.status(400).json({
                                 exito: false,
@@ -3610,16 +3312,6 @@ app.put('/api/actualizar', async (req, res) => {
                         exito: false,
                         error: 'El correo electrónico no cumple con un formato válido con dominio (ejemplo: usuario@dominio.com).'
                     });
-                }
-            }
-
-            for (const key of Object.keys(campos || {})) {
-                if (key.toUpperCase() === 'COM_CLI' || key.toLowerCase() === 'com_cli' ||
-                    key.toUpperCase() === 'PREF_CLI' || key.toLowerCase() === 'pref_cli' ||
-                    key.toUpperCase() === 'DIR_CLI' || key.toLowerCase() === 'dir_cli') {
-                    if (campos[key] !== undefined && campos[key] !== null) {
-                        campos[key] = sanitizarSqlYHtml(campos[key]);
-                    }
                 }
             }
         }
@@ -3738,15 +3430,6 @@ app.put('/api/actualizar', async (req, res) => {
                         }
                     }
 
-                    // Validación E27: USERNAME sin espacios
-                    if (keyUpper === 'USERNAME') {
-                        if (/\s/.test(String(valor))) {
-                            return res.status(400).json({
-                                exito: false,
-                                error: 'El nombre de usuario no puede contener espacios (E27).'
-                            });
-                        }
-                    }
 
                     // Validación E35: Nombres únicos en PROVEEDORES y CAT_SERVICIOS
                     if (keyUpper === 'NOM_PROV' && tabla.toUpperCase() === 'PROVEEDORES') {
@@ -3848,6 +3531,14 @@ app.put('/api/actualizar', async (req, res) => {
                         valor = String(valor).trim().toLowerCase() === 'administrador' ? 'Administrador' : 'Empleado';
                     }
 
+                    if (keyUpper === 'ESTADO' && tabla.toUpperCase() === 'USUARIOS') {
+                        const estadoNorm = normalizarEstado(valor);
+                        if (!estadoNorm) {
+                            return res.status(400).json({ exito: false, error: 'El estado debe ser Activo o Inactivo (RN-11).' });
+                        }
+                        valor = estadoNorm;
+                    }
+
                     // Validación E28: FORM_PAGO en VENTAS
                     if ((keyUpper === 'FORM_PAGO' || keyUpper === 'FORMA_PAGO') && tabla.toUpperCase() === 'VENTAS') {
                         const FORMAS_PAGO_PERMITIDAS = ['efectivo', 'tarjeta', 'transferencia'];
@@ -3883,13 +3574,13 @@ app.put('/api/actualizar', async (req, res) => {
                     // Validación monetaria E29 y E33
                     if (keyUpper.includes('PREC') || keyUpper.includes('COSTO') || keyUpper.includes('TOT') || keyUpper.includes('SUE') || keyUpper.includes('SALDO')) {
                         const rawStr = String(valor).trim();
-                        if (isNaN(Number(rawStr))) {
+                        if (isNaN(aNumero(rawStr))) {
                             return res.status(400).json({
                                 exito: false,
                                 error: `El campo ${key} debe ser un valor numérico válido (E29).`
                             });
                         }
-                        const numVal = parseFloat(rawStr);
+                        const numVal = aNumero(rawStr);
                         if ((keyUpper.includes('PREC') || keyUpper.includes('COSTO') || keyUpper.includes('SUE') || keyUpper.includes('SALDO')) && numVal < 0) {
                             return res.status(400).json({
                                 exito: false,
@@ -3905,9 +3596,13 @@ app.put('/api/actualizar', async (req, res) => {
                         valor = Math.round((numVal + Number.EPSILON) * 100) / 100;
                     }
 
+                    if (keyUpper === 'TAM_PLANT' && !(aNumero(valor) >= 0)) {
+                        return res.status(400).json({ exito: false, error: 'El tamaño de la planta solo acepta valores numéricos mayores o iguales a 0.' });
+                    }
+
                     // Validación de stock mayor o igual a 0
                     if (keyUpper.includes('STOCK')) {
-                        const numStock = Number(valor);
+                        const numStock = aNumero(valor);
                         if (isNaN(numStock) || !Number.isInteger(numStock) || numStock < 0) {
                             return res.status(400).json({
                                 exito: false,
@@ -3950,6 +3645,12 @@ app.put('/api/actualizar', async (req, res) => {
         res.json({ exito: true, mensaje: `Registro actualizado correctamente en ${tabla}` });
     } catch (err) {
         console.error('ERROR AL ACTUALIZAR:', err.message);
+        if (err.code === '22001') {
+            return res.status(400).json({ exito: false, error: 'Un texto excede la longitud máxima permitida (RN-19).' });
+        }
+        if (err.code === '23503') {
+            return res.status(400).json({ exito: false, error: 'No se pudo actualizar: la referencia indicada no existe en el sistema.' });
+        }
         if (err.code === '22008' || err.code === '22007') {
             return res.status(400).json({
                 exito: false,
@@ -4090,92 +3791,12 @@ async function procesarEliminacion(req, res, tabla, idColumn, idValue) {
         } catch (e) {}
     }
 
-    // Consultar datos de la venta para restaurar stock al eliminar (E20)
-    let ventaParaRestaurar = null;
-    if (tablaUpper === 'VENTAS') {
-        try {
-            const vCheck = await pool.query(`SELECT * FROM VENTAS WHERE TRIM(${col}) = TRIM($1)`, [idStr]);
-            ventaParaRestaurar = vCheck.rows[0] || null;
-        } catch (e) {
-            console.error('Aviso al consultar datos de venta antes de eliminar (E20):', e.message);
-        }
-    }
-
     try {
         const deleteQuery = `DELETE FROM ${tabla} WHERE TRIM(${col}) = TRIM($1)`;
         const delRes = await pool.query(deleteQuery, [idStr]);
 
         if (delRes.rowCount === 0) {
             return res.status(404).json({ exito: false, error: `No se encontró el registro "${idStr}" en la tabla "${tabla}".` });
-        }
-
-        // Si se eliminó una venta exitosamente, restaurar stock de productos y plantas vendidos (E20)
-        if (tablaUpper === 'VENTAS' && ventaParaRestaurar) {
-            try {
-                // 1. Restaurar stock de producto si la venta incluía producto
-                const idProd = (ventaParaRestaurar.ID_PRO || ventaParaRestaurar.id_pro || '').trim();
-                if (idProd && idProd.toUpperCase() !== 'N/A' && idProd.toUpperCase() !== 'NULL') {
-                    let cantProd = 1;
-                    let tieneColProd = false;
-                    for (const k of ['NUM_CAN', 'num_can', 'CANT_PRO', 'cant_pro', 'CANT_PRODUCTO', 'cant_producto', 'NUM_CAN_PRO', 'num_can_pro', 'CANTIDAD', 'cantidad']) {
-                        if (ventaParaRestaurar[k] !== undefined && ventaParaRestaurar[k] !== null && String(ventaParaRestaurar[k]).trim() !== '') {
-                            const n = parseInt(ventaParaRestaurar[k], 10);
-                            if (!isNaN(n)) {
-                                cantProd = n;
-                                tieneColProd = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (!tieneColProd) cantProd = 1;
-                    if (cantProd > 0) {
-                        await pool.query(
-                            'UPDATE PRODUCTOS SET STOCK_PRO = COALESCE(STOCK_PRO, 0) + $1 WHERE TRIM(ID_PRO) = TRIM($2)',
-                            [cantProd, idProd]
-                        );
-                        console.log(`[E20] Stock restaurado para producto ${idProd}: +${cantProd} tras eliminar venta ${idStr}`);
-                    }
-                }
-
-                // 2. Restaurar stock de planta si la venta incluía planta
-                const idPlanta = (ventaParaRestaurar.ID_PLANTA || ventaParaRestaurar.id_planta || '').trim();
-                if (idPlanta && idPlanta.toUpperCase() !== 'N/A' && idPlanta.toUpperCase() !== 'NULL') {
-                    let cantPlanta = 1;
-                    let tieneColPlanta = false;
-                    for (const k of ['NUM_CAN_PLANT', 'num_can_plant', 'CANT_PLANTA', 'cant_planta', 'CANT_PLANT', 'cant_plant', 'NUM_CAN_PLANTA', 'num_can_planta']) {
-                        if (ventaParaRestaurar[k] !== undefined && ventaParaRestaurar[k] !== null && String(ventaParaRestaurar[k]).trim() !== '') {
-                            const n = parseInt(ventaParaRestaurar[k], 10);
-                            if (!isNaN(n)) {
-                                cantPlanta = n;
-                                tieneColPlanta = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (!tieneColPlanta && (!idProd || idProd.toUpperCase() === 'N/A' || idProd.toUpperCase() === 'NULL')) {
-                        for (const k of ['CANTIDAD', 'cantidad']) {
-                            if (ventaParaRestaurar[k] !== undefined && ventaParaRestaurar[k] !== null && String(ventaParaRestaurar[k]).trim() !== '') {
-                                const n = parseInt(ventaParaRestaurar[k], 10);
-                                if (!isNaN(n)) {
-                                    cantPlanta = n;
-                                    tieneColPlanta = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if (!tieneColPlanta) cantPlanta = 1;
-                    if (cantPlanta > 0) {
-                        await pool.query(
-                            'UPDATE PLANTAS SET STOCK_PLANT = COALESCE(STOCK_PLANT, 0) + $1 WHERE TRIM(ID_PLANTA) = TRIM($2)',
-                            [cantPlanta, idPlanta]
-                        );
-                        console.log(`[E20] Stock restaurado para planta ${idPlanta}: +${cantPlanta} tras eliminar venta ${idStr}`);
-                    }
-                }
-            } catch (stockErr) {
-                console.error('[E20] Error al restaurar stock de venta eliminada:', stockErr.message);
-            }
         }
 
         if (tablaUpper === 'USUARIOS') {

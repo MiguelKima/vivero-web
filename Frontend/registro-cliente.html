@@ -2,6 +2,7 @@
 <html lang="es">
 <head>
     <meta charset="UTF-8">
+    <script src="/comun.js"></script>
     <title>Registro de Clientes - Vivero</title>
     <link rel="stylesheet" href="/style.css">
     
@@ -86,20 +87,20 @@
             <form novalidate onsubmit="guardarCliente(event)">
                 <div class="form-group">
                     <label>Nombre del Cliente:</label>
-                    <input type="text" id="nom_cli" required placeholder="Ej. Maria Lopez">
+                    <input type="text" id="nom_cli" maxlength="150" required placeholder="Ej. Maria Lopez">
                 </div>
                 <div class="form-group">
                     <label>Dirección:</label>
-                    <input type="text" id="dir_cli" placeholder="Ej. Insurgentes Sur 400">
+                    <input type="text" id="dir_cli" maxlength="250" placeholder="Ej. Insurgentes Sur 400">
                 </div>
                 <div class="form-group">
                     <label>Teléfono:</label>
-                    <input type="text" id="tel_cli" placeholder="Ej. 5512345678">
+                    <input type="text" id="tel_cli" maxlength="20" inputmode="tel" data-numero="telefono" placeholder="Ej. 5512345678">
                 </div>
                 
                 <div class="form-group email-container">
                     <label>Correo Electrónico:</label>
-                    <input type="text" id="cor_cli" autocomplete="off" placeholder="Ej. correo@dominio.com" oninput="manejarInputCorreo(this)">
+                    <input type="text" id="cor_cli" maxlength="150" autocomplete="off" placeholder="Ej. correo@dominio.com" oninput="manejarInputCorreo(this)">
                     <div id="sugerenciasCorreo" class="email-suggestions"></div>
                 </div>
 
@@ -109,7 +110,7 @@
                 </div>
                 <div class="form-group">
                     <label>Preferencia:</label>
-                    <input type="text" id="pref_cli" placeholder="Ej. Plantas de sombra">
+                    <input type="text" id="pref_cli" maxlength="250" placeholder="Ej. Plantas de sombra">
                 </div>
                 <button type="submit">Guardar Cliente</button>
             </form>

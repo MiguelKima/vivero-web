@@ -2,6 +2,7 @@
 <html lang="es">
 <head>
     <meta charset="UTF-8">
+    <script src="/comun.js"></script>
     <title>Panel de Control - Vivero</title>
     <link rel="stylesheet" href="/style.css">
     
@@ -182,28 +183,6 @@
                 .replace(/'/g, '&#39;');
         }
 
-        // Sanitización de entradas contra inyecciones SQL y etiquetas HTML (CU-52 / V-01 / V-07)
-        function sanitizarSqlYHtml(valor) {
-            if (valor === undefined || valor === null) return '';
-            let limpio = String(valor).trim();
-            // 1. Sanitización contra XSS y HTML (V-07):
-            limpio = limpio.replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '');
-            limpio = limpio.replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, '');
-            limpio = limpio.replace(/<[^>]+>/g, '');
-            limpio = limpio.replace(/javascript\s*:/gi, '');
-            limpio = limpio.replace(/on\w+\s*=/gi, '');
-            limpio = limpio.replace(/</g, '').replace(/>/g, '');
-
-            // 2. Sanitización contra Inyección SQL (V-01):
-            limpio = limpio.replace(/--+/g, '');
-            limpio = limpio.replace(/\/\*[\s\S]*?\*\//g, '');
-            limpio = limpio.replace(/;/g, '');
-            limpio = limpio.replace(/\b(DROP|TRUNCATE|ALTER|EXEC(UTE)?)\s+(TABLE|DATABASE|PROC(EDURE)?|VIEW)(\s+[a-zA-Z0-9_#]+)?\b/gi, '');
-            limpio = limpio.replace(/'\s*(OR|AND)\s*['\d\w]+\s*=\s*['\d\w]+/gi, '');
-
-            return limpio.trim();
-        }
-
         function cargarTodasLasTablas() {
             fetch('/api/proveedores').then(res => res.json()).then(data => {
                 if (data && data.length > 0) listaProveedores = data;
@@ -219,7 +198,7 @@
             });
             fetch('/api/dashboard/empleados').then(res => res.json()).then(data => llenarTabla('tabla-empleados', ['ID', 'Nombre', 'Puesto', 'Sueldo'], ['ID_EMP', 'NOM_EMP', 'PUE_EMP', 'SUE_EMP'], data, { tablaSQL: 'EMPLEADOS', idCol: 'ID_EMP' }));
             fetch('/api/dashboard/pedidos').then(res => res.json()).then(data => llenarTabla('tabla-pedidos', ['ID', 'Tipo', 'Cliente', 'Total'], ['ID_PED', 'TIP_PED', 'ID_CLI', 'TOT_PEDIDO'], data, { tablaSQL: 'PEDIDOS', idCol: 'ID_PED' }));
-            fetch('/api/dashboard/ventas').then(res => res.json()).then(data => llenarTabla('tabla-ventas', ['ID Venta', 'Cliente', 'Pago', 'Total'], ['ID_VEN', 'ID_CLI', 'FORM_PAGO', 'TOT_PAGO'], data, { tablaSQL: 'VENTAS', idCol: 'ID_VEN' }));
+            fetch('/api/dashboard/ventas').then(res => res.json()).then(data => llenarTabla('tabla-ventas', ['ID Venta', 'Cliente', 'Pago', 'Total', 'Saldo Pendiente'], ['ID_VEN', 'ID_CLI', 'FORM_PAGO', 'TOT_PAGO', 'SALDO_PAGO'], data, { tablaSQL: 'VENTAS', idCol: 'ID_VEN' }));
             fetch('/api/dashboard/servicios').then(res => res.json()).then(data => llenarTabla('tabla-servicios', ['ID', 'Cliente', 'Trabajo', 'Costo'], ['ID_SERV', 'ID_CLI', 'TRAB_REAL', 'COSTO_SERV'], data, { tablaSQL: 'SERVICIOS', idCol: 'ID_SERV' }));
             fetch('/api/dashboard/catalogo-servicios').then(res => res.json()).then(data => llenarTabla('tabla-cat-servicios', ['ID', 'Servicio', 'Costo Est.'], ['ID_CAT_SERV', 'NOM_SERV', 'COSTO_EST'], data, { tablaSQL: 'CAT_SERVICIOS', idCol: 'ID_CAT_SERV' }));
         }
@@ -439,7 +418,15 @@
                 else if (key === 'USERNAME') maxLenAttr = 'maxlength="80"';
                 else if (key === 'CURP_EMP') maxLenAttr = 'maxlength="18"';
                 else if (key === 'NOM_CLI' || key === 'NOM_PROV' || key === 'NOM_SERV' || key === 'NOM_CTFO' || key === 'NOM_COM') maxLenAttr = 'maxlength="150"';
-                else if (key === 'DESC_PRO' || key === 'DIR_EMP' || key === 'DIR_CLI' || key === 'DIR_PROV') maxLenAttr = 'maxlength="200"';
+                else if (key === 'DESC_PRO') maxLenAttr = 'maxlength="200"';
+                else if (key === 'DIR_EMP' || key === 'DIR_CLI' || key === 'DIR_PROV' || key === 'PREF_CLI' || key === 'PRO_PROV') maxLenAttr = 'maxlength="250"';
+
+                // Montos y cantidades: solo se aceptan números (RN-16 / RN-17)
+                let tipoNumero = '';
+                if (/^(STOCK|NUM_CAN)/.test(key)) tipoNumero = 'entero';
+                else if (/^(PREC|COSTO|SUE|TOT|SALDO|TAM_PLANT)/.test(key)) tipoNumero = 'decimal';
+                if (key === 'TEL_CLI') tipoNumero = 'telefono';
+                if (tipoNumero) inputType = 'text';
 
                 let htmlCampo = `
                     <div style="margin-bottom: 12px;" id="contenedor_${key}">
@@ -448,6 +435,7 @@
                                id="edit_${key}"
                                name="${key}"
                                data-name="${key.toLowerCase()}"
+                               ${tipoNumero ? `data-numero="${tipoNumero}" inputmode="decimal"` : ''}
                                step="any"
                                ${inputType === 'number' ? 'min="0"' : ''}
                                ${maxLenAttr}
@@ -538,23 +526,6 @@
 
             // Validación y sanitización específica para CLIENTES (CU-11 / CU-12 / CU-16 / CU-42 / CU-43 / CU-44 / CU-47 / CU-52 / RN-18 / V-01 / V-07)
             if (tabla.toUpperCase() === 'CLIENTES') {
-                // Sanitizar Comentarios, Preferencia y Dirección contra inyección SQL y etiquetas HTML (V-01 / V-07 / CU-52)
-                if (campos['COM_CLI'] !== undefined && campos['COM_CLI'] !== null) {
-                    campos['COM_CLI'] = sanitizarSqlYHtml(campos['COM_CLI']);
-                    const inputCom = document.getElementById('edit_COM_CLI');
-                    if (inputCom) inputCom.value = campos['COM_CLI'];
-                }
-                if (campos['PREF_CLI'] !== undefined && campos['PREF_CLI'] !== null) {
-                    campos['PREF_CLI'] = sanitizarSqlYHtml(campos['PREF_CLI']);
-                    const inputPref = document.getElementById('edit_PREF_CLI');
-                    if (inputPref) inputPref.value = campos['PREF_CLI'];
-                }
-                if (campos['DIR_CLI'] !== undefined && campos['DIR_CLI'] !== null) {
-                    campos['DIR_CLI'] = sanitizarSqlYHtml(campos['DIR_CLI']);
-                    const inputDir = document.getElementById('edit_DIR_CLI');
-                    if (inputDir) inputDir.value = campos['DIR_CLI'];
-                }
-
                 const rawCorreo = campos['COR_CLI'] !== undefined ? campos['COR_CLI'] : campos['cor_cli'];
                 if (rawCorreo !== undefined && rawCorreo !== null && String(rawCorreo).trim() !== '') {
                     const corVal = String(rawCorreo).trim();

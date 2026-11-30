@@ -2,6 +2,7 @@
 <html lang="es">
 <head>
     <meta charset="UTF-8">
+    <script src="/comun.js"></script>
     <title>Registro de Plantas - Vivero</title>
     <link rel="stylesheet" href="/style.css">
     
@@ -55,27 +56,27 @@
             <form novalidate onsubmit="guardarPlanta(event)">
                 <div class="form-group">
                     <label>Tipo de Planta (Opcional):</label>
-                    <input type="text" id="tipo" placeholder="Ej. Suculenta">
+                    <input type="text" id="tipo" maxlength="80" placeholder="Ej. Suculenta">
                 </div>
                 <div class="form-group">
                     <label>Nombre Científico:</label>
-                    <input type="text" id="cientifico" required placeholder="Ej. Echeveria elegans">
+                    <input type="text" id="cientifico" maxlength="150" required placeholder="Ej. Echeveria elegans">
                 </div>
                 <div class="form-group">
                     <label>Nombre Común:</label>
-                    <input type="text" id="comun" required placeholder="Ej. Rosa de alabastro">
+                    <input type="text" id="comun" maxlength="150" required placeholder="Ej. Rosa de alabastro">
                 </div>
                 <div class="form-group">
                     <label>Tamaño (cm) (Opcional):</label>
-                    <input type="number" id="tamano" step="0.01" placeholder="0.00">
+                    <input type="text" inputmode="decimal" data-numero="decimal" id="tamano" maxlength="50" placeholder="0.00">
                 </div>
                 <div class="form-group">
                     <label>Stock Inicial:</label>
-                    <input type="number" id="stock" min="0" step="1" placeholder="Ej. 10">
+                    <input type="text" inputmode="numeric" data-numero="entero" id="stock" placeholder="Ej. 10">
                 </div>
                 <div class="form-group">
                     <label>Precio Unitario ($):</label>
-                    <input type="number" id="precio" step="0.01" min="0" placeholder="Ej. 50.00">
+                    <input type="text" inputmode="decimal" data-numero="decimal" id="precio" placeholder="Ej. 50.00">
                 </div>
                 <div class="form-group">
                     <label>Proveedor:</label>
@@ -105,16 +106,10 @@
                 .then(data => {
                     const sel = document.getElementById('proveedor');
                     sel.innerHTML = '<option value="">Seleccione un proveedor</option>';
-                    data.forEach(p => sel.innerHTML += `<option value="${p.ID_PROV}">${p.NOM_PROV}</option>`);
+                    data.forEach(p => sel.innerHTML += `<option value="${esc(p.ID_PROV)}">${esc(p.NOM_PROV)}</option>`);
                 });
         };
 
-        function contieneSqlOHtml(valor) {
-            if (!valor || typeof valor !== 'string') return false;
-            const regexSql = /(\b(SELECT|INSERT|UPDATE|DELETE|DROP|CREATE|ALTER|TRUNCATE|EXEC(UTE)?|UNION|MERGE|GRANT|REVOKE)\b|--|\/\*|\*\/|;|\bOR\b\s+['"\d\w]+=\s*['"\d\w]+|\bAND\b\s+['"\d\w]+=\s*['"\d\w]+)/i;
-            const regexHtml = /(<[^>]*>|<\s*script\b|javascript:|on\w+\s*=)/i;
-            return regexSql.test(valor) || regexHtml.test(valor);
-        }
 
         function esNombreValido(str) {
             if (!str || typeof str !== 'string') return false;
@@ -139,14 +134,6 @@
                 return;
             }
 
-            // Detección y rechazo de SQL / HTML (CU-25 / V-01 / V-07)
-            if (contieneSqlOHtml(cientifico)) {
-                esExito = false;
-                document.getElementById('tituloModal').innerText = "Validación";
-                document.getElementById('textoModal').innerText = "El nombre científico contiene instrucciones SQL o etiquetas HTML no permitidas.";
-                document.getElementById('modalMensaje').style.display = 'flex';
-                return;
-            }
 
             if (!comun || !esNombreValido(comun)) {
                 esExito = false;
@@ -156,13 +143,6 @@
                 return;
             }
 
-            if (contieneSqlOHtml(comun)) {
-                esExito = false;
-                document.getElementById('tituloModal').innerText = "Validación";
-                document.getElementById('textoModal').innerText = "El nombre común contiene instrucciones SQL o etiquetas HTML no permitidas.";
-                document.getElementById('modalMensaje').style.display = 'flex';
-                return;
-            }
 
             if (!proveedor) {
                 esExito = false;

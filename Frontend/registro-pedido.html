@@ -2,6 +2,7 @@
 <html lang="es">
 <head>
     <meta charset="UTF-8">
+    <script src="/comun.js"></script>
     <title>Registro de Pedidos - Vivero</title>
     <link rel="stylesheet" href="/style.css">
     
@@ -94,7 +95,7 @@
 
                 <div class="form-group" id="grupo_dir_envio" style="display: none;">
                     <label>Dirección de Envío:</label>
-                    <input type="text" id="dir_envio" placeholder="Ej. Av. Insurgentes Sur 400, CDMX">
+                    <input type="text" id="dir_envio" maxlength="250" placeholder="Ej. Av. Insurgentes Sur 400, CDMX">
                 </div>
 
                 <div class="form-group">
@@ -113,7 +114,7 @@
 
                 <div class="form-group">
                     <label>Cantidad de Producto:</label>
-                    <input type="number" id="num_can" min="0" step="1" value="1" oninput="calcularTotalPedido()">
+                    <input type="text" inputmode="numeric" data-numero="entero" id="num_can" value="1" oninput="calcularTotalPedido()">
                 </div>
 
                 <div class="form-group">
@@ -125,7 +126,7 @@
 
                 <div class="form-group">
                     <label>Cantidad de Plantas:</label>
-                    <input type="number" id="num_can_plant" min="0" step="1" value="1" oninput="calcularTotalPedido()">
+                    <input type="text" inputmode="numeric" data-numero="entero" id="num_can_plant" value="1" oninput="calcularTotalPedido()">
                 </div>
 
                 <div class="form-group">
@@ -142,7 +143,7 @@
 
                 <div class="form-group">
                     <label>Tiempo Estimado de Entrega:</label>
-                    <input type="text" id="tiem_entrega" required placeholder="Ej. 2 horas / 3 días">
+                    <input type="text" id="tiem_entrega" maxlength="50" required placeholder="Ej. 2 horas / 3 días">
                 </div>
 
                 <button type="submit">Registrar Pedido</button>
@@ -189,7 +190,7 @@
             fetch('/api/clientes').then(res => res.json()).then(data => {
                 const sel = document.getElementById('id_cli');
                 sel.innerHTML = '<option value="">Seleccione un cliente</option>';
-                data.forEach(c => sel.innerHTML += `<option value="${c.ID_CLI}">${c.NOM_CLI} (${c.ID_CLI})</option>`);
+                data.forEach(c => sel.innerHTML += `<option value="${esc(c.ID_CLI)}">${esc(c.NOM_CLI)} (${esc(c.ID_CLI)})</option>`);
             });
 
             // Cargar productos
@@ -199,7 +200,7 @@
                 sel.innerHTML = '<option value="">Ninguno / Seleccione producto</option>';
                 data.forEach(p => {
                     const precio = parseFloat(p.PREC_PRO) || 0;
-                    sel.innerHTML += `<option value="${p.ID_PRO}">${p.DESC_PRO} ($${precio.toFixed(2)})</option>`;
+                    sel.innerHTML += `<option value="${esc(p.ID_PRO)}">${esc(p.DESC_PRO)} ($${precio.toFixed(2)})</option>`;
                 });
             });
 
@@ -210,7 +211,7 @@
                 sel.innerHTML = '<option value="">Ninguna / Seleccione planta</option>';
                 data.forEach(pl => {
                     const precio = parseFloat(pl.PREC_PLANTA) || 0;
-                    sel.innerHTML += `<option value="${pl.ID_PLANTA}">${pl.NOM_COM || pl.NOM_CTFO} ($${precio.toFixed(2)})</option>`;
+                    sel.innerHTML += `<option value="${esc(pl.ID_PLANTA)}">${esc(pl.NOM_COM || pl.NOM_CTFO)} ($${precio.toFixed(2)})</option>`;
                 });
             });
 
@@ -218,7 +219,7 @@
             fetch('/api/empleados').then(res => res.json()).then(data => {
                 const sel = document.getElementById('id_rep');
                 sel.innerHTML = '<option value="">Seleccione un repartidor</option>';
-                data.forEach(e => sel.innerHTML += `<option value="${e.ID_EMP}">${e.NOM_EMP} - ${e.PUE_EMP}</option>`);
+                data.forEach(e => sel.innerHTML += `<option value="${esc(e.ID_EMP)}">${esc(e.NOM_EMP)} - ${esc(e.PUE_EMP)}</option>`);
             });
 
             cargarHistorialPedidos();
@@ -292,12 +293,12 @@
                     pedidos.forEach(p => {
                         tabla += `
                             <tr style="border-bottom: 1px solid #dee2e6;">
-                                <td style="padding: 10px;">${p.ID_PED}</td>
-                                <td style="padding: 10px;">${p.NOM_CLI}</td>
-                                <td style="padding: 10px;">${p.TIP_ENV}</td>
+                                <td style="padding: 10px;">${esc(p.ID_PED)}</td>
+                                <td style="padding: 10px;">${esc(p.NOM_CLI)}</td>
+                                <td style="padding: 10px;">${esc(p.TIP_ENV)}</td>
                                 <td style="padding: 10px; font-weight: bold;">$${parseFloat(p.TOT_PEDIDO).toFixed(2)}</td>
                                 <td style="padding: 10px; text-align: center;">
-                                    <button type="button" onclick="verTicket('${p.ID_PED}')" style="background-color: var(--secondary-color); padding: 6px 12px; font-size: 13px;">Ver Ticket</button>
+                                    <button type="button" onclick="verTicket('${escJs(p.ID_PED)}')" style="background-color: var(--secondary-color); padding: 6px 12px; font-size: 13px;">Ver Ticket</button>
                                 </td>
                             </tr>
                         `;
@@ -319,26 +320,26 @@
             const generador = localStorage.getItem('usuarioLogueado') || 'Administrador';
 
             let articulosHTML = '';
-            if (p.DESC_PRO && p.DESC_PRO !== 'N/A') articulosHTML += `- Prod: ${p.DESC_PRO} (Cant: ${p.NUM_CAN})<br>`;
-            if (p.NOM_PLANTA && p.NOM_PLANTA !== 'N/A') articulosHTML += `- Planta: ${p.NOM_PLANTA} (Cant: ${p.NUM_CAN_PLANT})<br>`;
+            if (p.DESC_PRO && p.DESC_PRO !== 'N/A') articulosHTML += `- Prod: ${esc(p.DESC_PRO)} (Cant: ${esc(p.NUM_CAN)})<br>`;
+            if (p.NOM_PLANTA && p.NOM_PLANTA !== 'N/A') articulosHTML += `- Planta: ${esc(p.NOM_PLANTA)} (Cant: ${esc(p.NUM_CAN_PLANT)})<br>`;
 
             const contenido = `
                 <div class="ticket-box">
                     <center><strong>VIVERO LA PLAZA</strong><br>
                     Comprobante de Pedido<br>
                     ----------------------------------</center>
-                    <strong>Ticket Pedido:</strong> ${p.ID_PED}<br>
-                    <strong>Tipo de Pedido:</strong> ${p.TIP_PED}<br>
-                    <strong>Cliente:</strong> ${p.NOM_CLI}<br>
+                    <strong>Ticket Pedido:</strong> ${esc(p.ID_PED)}<br>
+                    <strong>Tipo de Pedido:</strong> ${esc(p.TIP_PED)}<br>
+                    <strong>Cliente:</strong> ${esc(p.NOM_CLI)}<br>
                     <strong>Atendió:</strong> ${generador}<br>
                     ----------------------------------<br>
                     <strong>Artículo(s):</strong><br>
                     ${articulosHTML}
                     ----------------------------------<br>
-                    <strong>Envío:</strong> ${p.TIP_ENV}<br>
-                    <strong>Dirección:</strong> ${p.DIR_ENVIO}<br>
-                    <strong>Repartidor:</strong> ${p.REPARTIDOR}<br>
-                    <strong>Tiempo Est.:</strong> ${p.TIEM_ENTREGA}<br>
+                    <strong>Envío:</strong> ${esc(p.TIP_ENV)}<br>
+                    <strong>Dirección:</strong> ${esc(p.DIR_ENVIO)}<br>
+                    <strong>Repartidor:</strong> ${esc(p.REPARTIDOR)}<br>
+                    <strong>Tiempo Est.:</strong> ${esc(p.TIEM_ENTREGA)}<br>
                     ----------------------------------<br>
                     <strong>Total del Pedido:</strong> $${parseFloat(p.TOT_PEDIDO).toFixed(2)}<br>
                     <center>----------------------------------<br>

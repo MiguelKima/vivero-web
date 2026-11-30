@@ -46,6 +46,7 @@
                 if (data.exito) {
                     localStorage.setItem('usuarioLogueado', data.usuario.USERNAME);
                     localStorage.setItem('rolUsuario', data.usuario.ROL);
+                    localStorage.setItem('tokenSesion', data.token);
                     window.location.href = 'dashboard.html';
                 } else {
                     document.getElementById('tituloModal').innerText = "Acceso Denegado";
