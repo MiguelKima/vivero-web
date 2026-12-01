@@ -28,6 +28,13 @@
             const esAdmin = rol && (rol.toLowerCase() === 'admin' || rol.toLowerCase() === 'administrador');
             if (!esAdmin) {
                 document.querySelectorAll('nav a[href="registro-empleado.html"], nav a[href="registro-usuario.html"], nav a[href="registro-catalogo-servicio.html"]').forEach(el => el.style.display = 'none');
+                // E71: mismo bloqueo que las demás ventanas exclusivas de administrador
+                const contenido = document.querySelector('.container');
+                if (contenido) contenido.style.display = 'none';
+                document.getElementById('tituloModal').innerText = 'Acceso No Autorizado';
+                document.getElementById('textoModal').innerText = 'Se requieren privilegios de Administrador para gestionar proveedores (CU-03 / RN-34 / RN-35).';
+                document.getElementById('modalMensaje').style.display = 'flex';
+                document.querySelector('#modalMensaje button').onclick = () => window.location.replace('dashboard.html');
             }
         });
     </script>
@@ -71,8 +78,8 @@
                     <input type="text" id="dir_prov" maxlength="250" placeholder="Ej. Av. Siempre Viva 123">
                 </div>
                 <div class="form-group">
-                    <label>Contacto (Teléfono/Email):</label>
-                    <input type="text" id="con_prov" maxlength="150" placeholder="Ej. 5512345678">
+                    <label>Correo Electrónico:</label>
+                    <input type="text" id="con_prov" maxlength="150" placeholder="contacto@proveedor.com">
                 </div>
                 <div class="form-group">
                     <label>Producto Principal que Provee:</label>

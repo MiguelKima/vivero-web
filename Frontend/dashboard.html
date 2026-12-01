@@ -40,7 +40,8 @@
             margin-top: 20px;
         }
         .table-scroll {
-            max-height: 200px;
+            overflow-x: auto;
+            max-height: 320px;
             overflow-y: auto;
             border: 1px solid #dee2e6;
             border-radius: 4px;
@@ -184,23 +185,23 @@
         }
 
         function cargarTodasLasTablas() {
-            fetch('/api/proveedores').then(res => res.json()).then(data => {
-                if (data && data.length > 0) listaProveedores = data;
-            }).catch(() => {});
+            // E74: todas las columnas de las 9 tablas. E72: aviso si falla la carga. E96: proveedores se piden una sola vez
+            const tabla = (url, id, columnas, tablaSQL, idCol, alCargar) => cargarLista(url)
+                .then(data => {
+                    if (alCargar) alCargar(data);
+                    llenarTabla(id, columnas.map(c => c[0]), columnas.map(c => c[1]), data, { tablaSQL, idCol });
+                })
+                .catch(() => falloCarga(id));
 
-            // Llamadas dinámicas: ID Tabla | Cabeceras Visuales | Columnas Reales de SQL | Data | Config del backend
-            fetch('/api/plantas').then(res => res.json()).then(data => llenarTabla('tabla-plantas', ['ID', 'Científico', 'Stock'], ['ID_PLANTA', 'NOM_CTFO', 'STOCK_PLANT'], data, { tablaSQL: 'PLANTAS', idCol: 'ID_PLANTA' }));
-            fetch('/api/dashboard/productos').then(res => res.json()).then(data => llenarTabla('tabla-productos', ['ID', 'Descripción', 'Stock', 'Precio', 'Proveedor'], ['ID_PRO', 'DESC_PRO', 'STOCK_PRO', 'PREC_PRO', 'ID_PROV'], data, { tablaSQL: 'PRODUCTOS', idCol: 'ID_PRO' }));
-            fetch('/api/dashboard/clientes').then(res => res.json()).then(data => llenarTabla('tabla-clientes', ['ID', 'Nombre', 'Teléfono', 'Correo'], ['ID_CLI', 'NOM_CLI', 'TEL_CLI', 'COR_CLI'], data, { tablaSQL: 'CLIENTES', idCol: 'ID_CLI' }));
-            fetch('/api/dashboard/proveedores').then(res => res.json()).then(data => {
-                if (data && data.length > 0) listaProveedores = data;
-                llenarTabla('tabla-proveedores', ['ID', 'Nombre', 'RFC', 'Contacto/Correo'], ['ID_PROV', 'NOM_PROV', 'RFC_PROV', 'CON_PROV'], data, { tablaSQL: 'PROVEEDORES', idCol: 'ID_PROV' });
-            });
-            fetch('/api/dashboard/empleados').then(res => res.json()).then(data => llenarTabla('tabla-empleados', ['ID', 'Nombre', 'Puesto', 'Sueldo'], ['ID_EMP', 'NOM_EMP', 'PUE_EMP', 'SUE_EMP'], data, { tablaSQL: 'EMPLEADOS', idCol: 'ID_EMP' }));
-            fetch('/api/dashboard/pedidos').then(res => res.json()).then(data => llenarTabla('tabla-pedidos', ['ID', 'Tipo', 'Cliente', 'Total'], ['ID_PED', 'TIP_PED', 'ID_CLI', 'TOT_PEDIDO'], data, { tablaSQL: 'PEDIDOS', idCol: 'ID_PED' }));
-            fetch('/api/dashboard/ventas').then(res => res.json()).then(data => llenarTabla('tabla-ventas', ['ID Venta', 'Cliente', 'Pago', 'Total', 'Saldo Pendiente'], ['ID_VEN', 'ID_CLI', 'FORM_PAGO', 'TOT_PAGO', 'SALDO_PAGO'], data, { tablaSQL: 'VENTAS', idCol: 'ID_VEN' }));
-            fetch('/api/dashboard/servicios').then(res => res.json()).then(data => llenarTabla('tabla-servicios', ['ID', 'Cliente', 'Trabajo', 'Costo'], ['ID_SERV', 'ID_CLI', 'TRAB_REAL', 'COSTO_SERV'], data, { tablaSQL: 'SERVICIOS', idCol: 'ID_SERV' }));
-            fetch('/api/dashboard/catalogo-servicios').then(res => res.json()).then(data => llenarTabla('tabla-cat-servicios', ['ID', 'Servicio', 'Costo Est.'], ['ID_CAT_SERV', 'NOM_SERV', 'COSTO_EST'], data, { tablaSQL: 'CAT_SERVICIOS', idCol: 'ID_CAT_SERV' }));
+            tabla('/api/plantas', 'tabla-plantas', [['ID', 'ID_PLANTA'], ['Tipo', 'TIP_PLANTA'], ['Científico', 'NOM_CTFO'], ['Nombre Común', 'NOM_COM'], ['Tamaño', 'TAM_PLANT'], ['Stock', 'STOCK_PLANT'], ['Precio', 'PREC_PLANTA'], ['Proveedor', 'PROV_PLANT']], 'PLANTAS', 'ID_PLANTA');
+            tabla('/api/dashboard/productos', 'tabla-productos', [['ID', 'ID_PRO'], ['Tipo', 'TIP_PRO'], ['Descripción', 'DESC_PRO'], ['Stock', 'STOCK_PRO'], ['Precio', 'PREC_PRO'], ['Proveedor', 'ID_PROV']], 'PRODUCTOS', 'ID_PRO');
+            tabla('/api/dashboard/clientes', 'tabla-clientes', [['ID', 'ID_CLI'], ['Nombre', 'NOM_CLI'], ['Dirección', 'DIR_CLI'], ['Teléfono', 'TEL_CLI'], ['Correo', 'COR_CLI'], ['Comentarios', 'COM_CLI'], ['Preferencia', 'PREF_CLI']], 'CLIENTES', 'ID_CLI');
+            tabla('/api/dashboard/proveedores', 'tabla-proveedores', [['ID', 'ID_PROV'], ['Tipo de Suministro', 'TIP_SUM'], ['Nombre', 'NOM_PROV'], ['RFC', 'RFC_PROV'], ['Dirección', 'DIR_PROV'], ['Contacto/Correo', 'CON_PROV'], ['Productos', 'PRO_PROV']], 'PROVEEDORES', 'ID_PROV', data => { listaProveedores = data; });
+            tabla('/api/dashboard/empleados', 'tabla-empleados', [['ID', 'ID_EMP'], ['Tipo', 'TIP_EMP'], ['CURP', 'CURP_EMP'], ['Nombre', 'NOM_EMP'], ['Dirección', 'DIR_EMP'], ['Puesto', 'PUE_EMP'], ['Horario', 'HOR_EMP'], ['Sueldo', 'SUE_EMP']], 'EMPLEADOS', 'ID_EMP');
+            tabla('/api/dashboard/pedidos', 'tabla-pedidos', [['ID', 'ID_PED'], ['Tipo', 'TIP_PED'], ['Envío', 'TIP_ENV'], ['Dirección', 'DIR_ENVIO'], ['Cliente', 'ID_CLI'], ['Producto', 'ID_PRO'], ['Cant. Prod.', 'NUM_CAN'], ['Planta', 'ID_PLANTA'], ['Cant. Plantas', 'NUM_CAN_PLANT'], ['Repartidor', 'ID_REP'], ['Tiempo', 'TIEM_ENTREGA'], ['Total', 'TOT_PEDIDO']], 'PEDIDOS', 'ID_PED');
+            tabla('/api/dashboard/ventas', 'tabla-ventas', [['ID Venta', 'ID_VEN'], ['Cliente', 'ID_CLI'], ['Producto', 'ID_PRO'], ['Cant. Prod.', 'NUM_CAN'], ['Planta', 'ID_PLANTA'], ['Cant. Plantas', 'NUM_CAN_PLANT'], ['Fecha', 'FECHA_COMP'], ['Pago', 'FORM_PAGO'], ['Total', 'TOT_PAGO'], ['Saldo Pendiente', 'SALDO_PAGO']], 'VENTAS', 'ID_VEN');
+            tabla('/api/dashboard/servicios', 'tabla-servicios', [['ID', 'ID_SERV'], ['Cliente', 'ID_CLI'], ['Trabajo', 'TRAB_REAL'], ['Fecha', 'FECHA_EJEC'], ['Costo', 'COSTO_SERV'], ['Empleado', 'ID_EMP']], 'SERVICIOS', 'ID_SERV');
+            tabla('/api/dashboard/catalogo-servicios', 'tabla-cat-servicios', [['ID', 'ID_CAT_SERV'], ['Servicio', 'NOM_SERV'], ['Descripción', 'DESC_SERV'], ['Costo Est.', 'COSTO_EST']], 'CAT_SERVICIOS', 'ID_CAT_SERV');
         }
 
         window.onload = function() {
@@ -231,7 +232,7 @@
                     if (typeof val === 'number' && (k.includes('PREC') || k.includes('COSTO') || k.includes('TOT') || k.includes('SUE') || k.includes('SALDO'))) {
                         html += `<td>$${val.toFixed(2)}</td>`;
                     } else if (val === '' && (k.includes('PREC') || k.includes('COSTO') || k.includes('TOT') || k.includes('SUE') || k.includes('SALDO'))) {
-                        html += `<td>$0.00</td>`;
+                        html += `<td>N/A</td>`;
                     } else {
                         html += `<td>${escapeHtml(val)}</td>`;
                     }
@@ -408,18 +409,34 @@
                     labelText = 'Nombre Común';
                 }
 
+                // E75: etiquetas legibles para todas las columnas
+                const ETIQUETAS = {
+                    ID_PROV: 'Proveedor', ID_CLI: 'Cliente', ID_EMP: 'Empleado', ID_PRO: 'Producto', ID_PLANTA: 'Planta', ID_REP: 'Repartidor',
+                    ID_PED: 'ID Pedido', ID_VEN: 'ID Venta', ID_SERV: 'ID Servicio', ID_CAT_SERV: 'ID Catálogo',
+                    TIP_PED: 'Tipo de Pedido', TIP_ENV: 'Tipo de Envío', DIR_ENVIO: 'Dirección de Envío', NUM_CAN: 'Cantidad de Producto',
+                    NUM_CAN_PLANT: 'Cantidad de Plantas', TIEM_ENTREGA: 'Tiempo de Entrega', TOT_PEDIDO: 'Total del Pedido',
+                    FECHA_COMP: 'Fecha de Venta', FORM_PAGO: 'Forma de Pago', TOT_PAGO: 'Total de la Venta', SALDO_PAGO: 'Saldo Pendiente',
+                    TRAB_REAL: 'Trabajo Realizado', FECHA_EJEC: 'Fecha de Ejecución', COSTO_SERV: 'Costo del Servicio',
+                    NOM_SERV: 'Nombre del Servicio', DESC_SERV: 'Descripción', COSTO_EST: 'Costo Estimado', TAM_PLANT: 'Tamaño (cm)'
+                };
+                if (isPrimaryKey) labelText = 'ID del Registro';
+                else if (labelText === key && ETIQUETAS[key]) labelText = ETIQUETAS[key];
+
                 // Solo las llaves primarias o nombres obligatorios llevan required
-                const isRequired = isPrimaryKey || key === 'NOM_CLI' || key === 'NOM_PROV' || key === 'NOM_SERV' || key === 'NOM_EMP' || key === 'DESC_PRO' || key === 'ID_PROV';
+                const isRequired = isPrimaryKey || key === 'NOM_CLI' || key === 'NOM_PROV' || key === 'NOM_SERV' || key === 'NOM_EMP' || key === 'DESC_PRO' || key === 'ID_PROV' || key === 'PROV_PLANT';
                 
-                // Longitudes según Diccionario de Datos (N4 / RN-19)
-                let maxLenAttr = '';
-                if (key === 'NOM_EMP') maxLenAttr = 'maxlength="150"';
-                else if (key === 'TRAB_REAL') maxLenAttr = 'maxlength="200"';
-                else if (key === 'USERNAME') maxLenAttr = 'maxlength="80"';
-                else if (key === 'CURP_EMP') maxLenAttr = 'maxlength="18"';
-                else if (key === 'NOM_CLI' || key === 'NOM_PROV' || key === 'NOM_SERV' || key === 'NOM_CTFO' || key === 'NOM_COM') maxLenAttr = 'maxlength="150"';
-                else if (key === 'DESC_PRO') maxLenAttr = 'maxlength="200"';
-                else if (key === 'DIR_EMP' || key === 'DIR_CLI' || key === 'DIR_PROV' || key === 'PREF_CLI' || key === 'PRO_PROV') maxLenAttr = 'maxlength="250"';
+                // E96: longitud máxima en todos los campos (Diccionario de Datos, RN-19)
+                const LARGOS = {
+                    TIP_SUM: 100, NOM_PROV: 150, RFC_PROV: 13, DIR_PROV: 250, CON_PROV: 150, PRO_PROV: 250,
+                    NOM_CLI: 150, DIR_CLI: 250, TEL_CLI: 20, COR_CLI: 150, COM_CLI: 1000, PREF_CLI: 250,
+                    TIP_EMP: 50, CURP_EMP: 18, NOM_EMP: 150, DIR_EMP: 250, PUE_EMP: 80, HOR_EMP: 50,
+                    TIP_PRO: 80, DESC_PRO: 200, TIP_PLANTA: 80, NOM_CTFO: 150, NOM_COM: 150, TAM_PLANT: 8,
+                    USERNAME: 80, TIP_PED: 50, TIP_ENV: 50, DIR_ENVIO: 250, TIEM_ENTREGA: 50, FORM_PAGO: 50,
+                    TRAB_REAL: 200, NOM_SERV: 150, DESC_SERV: 1000, FECHA_COMP: 19, FECHA_EJEC: 10,
+                    STOCK_PRO: 6, STOCK_PLANT: 6, NUM_CAN: 6, NUM_CAN_PLANT: 6,
+                    PREC_PRO: 11, PREC_PLANTA: 11, SUE_EMP: 11, COSTO_EST: 11, COSTO_SERV: 11, TOT_PEDIDO: 11, TOT_PAGO: 11, SALDO_PAGO: 11
+                };
+                const maxLenAttr = `maxlength="${LARGOS[key] || 20}"`;
 
                 // Montos y cantidades: solo se aceptan números (RN-16 / RN-17)
                 let tipoNumero = '';
@@ -611,6 +628,10 @@
                 }
 
                 const rawProvPlanta = campos['PROV_PLANT'] !== undefined ? campos['PROV_PLANT'] : campos['prov_plant'];
+                if (!String(rawProvPlanta ?? '').trim()) {
+                    mostrarMensaje("Validación", 'El proveedor es obligatorio.');
+                    return;
+                }
                 if (rawProvPlanta !== undefined && rawProvPlanta !== null && String(rawProvPlanta).trim() !== '') {
                     const provVal = String(rawProvPlanta).trim().toLowerCase();
                     if (!listaProveedores || listaProveedores.length === 0) {

@@ -63,7 +63,7 @@
                 </div>
                 <div class="form-group">
                     <label>Contraseña:</label>
-                    <input type="password" id="password" required placeholder="******">
+                    <input type="password" id="password" required maxlength="72" placeholder="******">
                 </div>
                 <div class="form-group">
                     <label>Rol del Sistema:</label>
@@ -106,6 +106,15 @@
         </div>
     </div>
 
+    <div id="modalConfirmarUsuario" class="custom-modal">
+        <div class="custom-modal-content">
+            <h3 id="tituloConfirmarUsuario">Confirmar</h3>
+            <p id="textoConfirmarUsuario"></p>
+            <button type="button" id="btnConfirmarUsuario">Sí, continuar</button>
+            <button type="button" onclick="document.getElementById('modalConfirmarUsuario').style.display='none'">Cancelar</button>
+        </div>
+    </div>
+
     <!-- Modal Corporativo -->
     <div id="modalMensaje" class="custom-modal">
         <div class="custom-modal-content">
@@ -142,6 +151,17 @@
                         <option value="">Ninguno / Sin empleado asociado</option>
                     </select>
                 </div>
+                <div class="form-group" style="margin-bottom: 15px;">
+                    <label style="display: block; font-weight: 600; margin-bottom: 5px;">Estado:</label>
+                    <select id="edit_estado" style="width: 100%; padding: 8px; border: 1px solid #ccc; border-radius: 4px;">
+                        <option value="Activo">Activo</option>
+                        <option value="Inactivo">Inactivo</option>
+                    </select>
+                </div>
+                <div class="form-group" style="margin-bottom: 20px;">
+                    <label style="display: block; font-weight: 600; margin-bottom: 5px;">Nueva contraseña (opcional):</label>
+                    <input type="password" id="edit_password" maxlength="72" autocomplete="new-password" placeholder="Dejar vacío para no cambiarla" style="width: 100%; padding: 8px; border: 1px solid #ccc; border-radius: 4px;">
+                </div>
                 <div style="display: flex; gap: 10px;">
                     <button type="submit" style="background-color: var(--primary-color); color: white; padding: 10px; border: none; border-radius: 4px; cursor: pointer; flex: 1; font-weight: bold;">Guardar Cambios</button>
                     <button type="button" onclick="cerrarEditarUsuario()" style="background-color: #6c757d; color: white; padding: 10px; border: none; border-radius: 4px; cursor: pointer; flex: 1;">Cancelar</button>
@@ -175,8 +195,7 @@
         };
 
         function cargarEmpleados() {
-            fetch('/api/empleados')
-                .then(res => res.json())
+            cargarLista('/api/empleados')
                 .then(data => {
                     const sel = document.getElementById('id_emp');
                     sel.innerHTML = '<option value="">Ninguno / Sin empleado asociado</option>';
@@ -186,7 +205,7 @@
                         });
                     }
                 })
-                .catch(err => console.error("Error cargando empleados:", err));
+                .catch(() => falloCarga('id_emp'));
         }
 
         function cargarUsuariosSistema() {
@@ -220,21 +239,25 @@
                         const textoBoton = esInactivo ? 'Activar' : 'Deshabilitar';
                         const colorBoton = esInactivo ? '#2b9348' : '#d90429';
                         const nuevoEstado = esInactivo ? 'Activo' : 'Inactivo';
+                        // E44: ni el administrador principal ni uno mismo pueden deshabilitarse
+                        const protegido = String(u.ID_USUARIO).toUpperCase() === 'USR-001' || String(u.USERNAME).toLowerCase() === 'admin'
+                            || u.USERNAME === localStorage.getItem('usuarioLogueado');
 
                         tabla += `
                             <tr style="border-bottom: 1px solid #dee2e6;">
                                 <td style="padding: 10px;">${esc(u.ID_USUARIO)}</td>
                                 <td style="padding: 10px;">${esc(u.USERNAME)}</td>
                                 <td style="padding: 10px;">${esc(u.ROL)}</td>
-                                <td style="padding: 10px;">${esc(u.ID_EMP || 'N/A')}</td>
+                                <td style="padding: 10px;">${esc(u.ID_EMP ? (u.NOM_EMP || 'referencia rota') + ' (' + u.ID_EMP + ')' : 'N/A')}</td>
                                 <td style="padding: 10px; ${colorEstado}">${esc(u.ESTADO || 'Activo')}</td>
                                 <td style="padding: 10px; text-align: center; display: flex; gap: 6px; justify-content: center;">
-                                    <button onclick="abrirEditarUsuario('${escJs(u.ID_USUARIO)}', '${escJs(u.USERNAME)}', '${escJs(u.ROL)}', '${escJs(u.ID_EMP || '')}')" style="background-color: #ffc107; color: #000; padding: 6px 12px; font-size: 13px; font-weight: bold; border: none; border-radius: 4px; cursor: pointer;">
+                                    <button onclick="abrirEditarUsuario('${escJs(u.ID_USUARIO)}', '${escJs(u.USERNAME)}', '${escJs(u.ROL)}', '${escJs(u.ID_EMP || '')}', '${escJs(u.ESTADO || 'Activo')}')" style="background-color: #ffc107; color: #000; padding: 6px 12px; font-size: 13px; font-weight: bold; border: none; border-radius: 4px; cursor: pointer;">
                                         Editar
                                     </button>
-                                    <button onclick="cambiarEstado('${escJs(u.ID_USUARIO)}', '${nuevoEstado}')" style="background-color: ${colorBoton}; padding: 6px 12px; font-size: 13px; border: none; border-radius: 4px; cursor: pointer;">
+                                    ${protegido ? '' : `<button onclick="cambiarEstado('${escJs(u.ID_USUARIO)}', '${nuevoEstado}')" style="background-color: ${colorBoton}; padding: 6px 12px; font-size: 13px; border: none; border-radius: 4px; cursor: pointer;">
                                         ${textoBoton}
                                     </button>
+                                    <button onclick="eliminarUsuario('${escJs(u.ID_USUARIO)}', '${escJs(u.USERNAME)}')" style="background-color: #6c1d1d; color: white; padding: 6px 12px; font-size: 13px; border: none; border-radius: 4px; cursor: pointer;">Eliminar</button>`}
                                 </td>
                             </tr>
                         `;
@@ -248,15 +271,43 @@
                 });
         }
 
+        function confirmar(titulo, texto, accion) {
+            document.getElementById('tituloConfirmarUsuario').innerText = titulo;
+            document.getElementById('textoConfirmarUsuario').innerText = texto;
+            document.getElementById('btnConfirmarUsuario').onclick = () => {
+                document.getElementById('modalConfirmarUsuario').style.display = 'none';
+                accion();
+            };
+            document.getElementById('modalConfirmarUsuario').style.display = 'flex';
+        }
+
+        function eliminarUsuario(idUsuario, nombre) {
+            confirmar('Eliminar usuario', `¿Eliminar definitivamente al usuario "${nombre}" (${idUsuario})?`, () => {
+                fetch(`/api/usuarios/${encodeURIComponent(idUsuario)}`, { method: 'DELETE' })
+                    .then(res => res.json())
+                    .then(data => {
+                        mostrarAviso(data.exito ? 'Usuario eliminado' : 'Aviso', data.mensaje || data.error, false);
+                        cargarUsuariosSistema();
+                    })
+                    .catch(() => mostrarAviso('Error de Conexión', 'Error de comunicación con el servidor.', false));
+            });
+        }
+
         function cambiarEstado(idUsuario, nuevoEstado) {
+            if (nuevoEstado === 'Inactivo') {
+                confirmar('Deshabilitar usuario', `¿Deshabilitar a ${idUsuario}? No podrá iniciar sesión.`, () => aplicarEstado(idUsuario, nuevoEstado));
+            } else {
+                aplicarEstado(idUsuario, nuevoEstado);
+            }
+        }
+
+        function aplicarEstado(idUsuario, nuevoEstado) {
             fetch(`/api/usuarios/${idUsuario}/estado`, {
                 method: 'PUT',
                 headers: { 
-                    'Content-Type': 'application/json',
-                    'x-rol-usuario': localStorage.getItem('rolUsuario') || '',
-                    'x-usuario': localStorage.getItem('usuarioLogueado') || ''
+                    'Content-Type': 'application/json'
                 },
-                body: JSON.stringify({ estado: nuevoEstado, rol_solicitante: localStorage.getItem('rolUsuario') || '' })
+                body: JSON.stringify({ estado: nuevoEstado })
             })
             .then(res => res.json())
             .then(data => {
@@ -328,17 +379,13 @@
                 username: username,
                 password: password,
                 rol: rol,
-                id_emp: idEmpVal && idEmpVal.trim() && idEmpVal.trim().toLowerCase() !== 'null' ? idEmpVal.trim() : null,
-                rol_solicitante: localStorage.getItem('rolUsuario') || 'Administrador',
-                usuarioLogueado: localStorage.getItem('usuarioLogueado') || 'admin'
+                id_emp: idEmpVal && idEmpVal.trim() && idEmpVal.trim().toLowerCase() !== 'null' ? idEmpVal.trim() : null
             };
 
             fetch('/api/usuarios', {
                 method: 'POST',
                 headers: { 
-                    'Content-Type': 'application/json',
-                    'x-rol-usuario': localStorage.getItem('rolUsuario') || 'Administrador',
-                    'x-usuario': localStorage.getItem('usuarioLogueado') || 'admin'
+                    'Content-Type': 'application/json'
                 },
                 body: JSON.stringify(datos)
             })
@@ -354,6 +401,9 @@
                     document.getElementById('tituloModal').innerText = "Registro Exitoso";
                     document.getElementById('textoModal').innerText = data.mensaje;
                     document.getElementById('modalMensaje').style.display = 'flex';
+                    // E95: solo se recarga la tabla
+                    esExito = false;
+                    event.target.reset();
                     cargarUsuariosSistema();
                 } else {
                     esExito = false;
@@ -372,11 +422,13 @@
             });
         }
 
-        function abrirEditarUsuario(idUsuario, username, rol, idEmp) {
+        function abrirEditarUsuario(idUsuario, username, rol, idEmp, estado) {
+            document.getElementById('edit_estado').value = String(estado).toLowerCase() === 'inactivo' ? 'Inactivo' : 'Activo';
+            document.getElementById('edit_password').value = '';
             document.getElementById('edit_id_usuario').value = idUsuario;
             document.getElementById('edit_id_display').value = idUsuario;
             document.getElementById('edit_username').value = username;
-            document.getElementById('edit_rol').value = rol;
+            document.getElementById('edit_rol').value = rol.toLowerCase() === 'admin' ? 'Administrador' : rol;
 
             const origSelect = document.getElementById('id_emp');
             const editSelect = document.getElementById('edit_id_emp');
@@ -408,20 +460,23 @@
                 return;
             }
 
+            const nuevaPassword = document.getElementById('edit_password').value;
+            if (nuevaPassword && nuevaPassword.trim().length < 4) {
+                mostrarAviso("Validación", "La contraseña debe tener una longitud mínima de 4 caracteres (E25).", false);
+                return;
+            }
             const payload = {
+                ...(nuevaPassword ? { password: nuevaPassword } : {}),
+                estado: document.getElementById('edit_estado').value,
                 username: nuevoUsername,
                 rol: nuevoRol,
-                id_emp: nuevoIdEmp && nuevoIdEmp.trim() && nuevoIdEmp.trim().toLowerCase() !== 'null' ? nuevoIdEmp.trim() : null,
-                rol_solicitante: localStorage.getItem('rolUsuario') || 'Administrador',
-                usuarioLogueado: localStorage.getItem('usuarioLogueado') || 'admin'
+                id_emp: nuevoIdEmp && nuevoIdEmp.trim() && nuevoIdEmp.trim().toLowerCase() !== 'null' ? nuevoIdEmp.trim() : null
             };
 
             fetch(`/api/usuarios/${encodeURIComponent(idUsuario)}`, {
                 method: 'PUT',
                 headers: {
-                    'Content-Type': 'application/json',
-                    'x-rol-usuario': localStorage.getItem('rolUsuario') || 'Administrador',
-                    'x-usuario': localStorage.getItem('usuarioLogueado') || 'admin'
+                    'Content-Type': 'application/json'
                 },
                 body: JSON.stringify(payload)
             })

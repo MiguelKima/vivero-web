@@ -93,7 +93,7 @@
 
                 <div class="form-group">
                     <label>Producto del Inventario (Opcional):</label>
-                    <select id="id_producto" onchange="calcularTotal()">
+                    <select id="id_producto" onchange="cantidadInicial('cant_producto', this.value); calcularTotal()">
                         <option value="">Ninguno / Seleccione producto</option>
                     </select>
                 </div>
@@ -105,7 +105,7 @@
 
                 <div class="form-group">
                     <label>Planta del Vivero (Opcional):</label>
-                    <select id="id_planta" onchange="calcularTotal()">
+                    <select id="id_planta" onchange="cantidadInicial('cant_planta', this.value); calcularTotal()">
                         <option value="">Ninguna / Seleccione planta</option>
                     </select>
                 </div>
@@ -118,6 +118,7 @@
                 <div class="form-group">
                     <label>Forma de Pago:</label>
                     <select id="forma_pago" required>
+                        <option value="">Seleccione forma de pago</option>
                         <option value="Efectivo">Efectivo</option>
                         <option value="Tarjeta">Tarjeta de Crédito / Débito</option>
                         <option value="Transferencia">Transferencia</option>
@@ -168,18 +169,32 @@
         let listaPlantas = [];
         let ventasGlobales = [];
         let procesandoVenta = false;
+        let intentoVenta = null; // E60: la misma venta conserva su clave hasta registrarse
+
+        function cantidadInicial(idCampo, articulo) {
+            const campo = document.getElementById(idCampo);
+            if (!articulo) campo.value = '0';
+            else if (!campo.value || campo.value === '0') campo.value = '1';
+        }
+
+        // E91: fecha con formato fijo dd/mm/aaaa hh:mm
+        function formatoFecha(valor) {
+            const d = valor ? new Date(valor) : null;
+            if (!d || isNaN(d.getTime())) return 'N/A';
+            const p = n => String(n).padStart(2, '0');
+            return `${p(d.getDate())}/${p(d.getMonth() + 1)}/${d.getFullYear()} ${p(d.getHours())}:${p(d.getMinutes())}`;
+        }
 
         window.onload = function() {
-            fetch('/api/clientes')
-                .then(res => res.json())
+            cargarLista('/api/clientes')
                 .then(data => {
                     const sel = document.getElementById('id_cliente');
                     sel.innerHTML = '<option value="">Seleccione un cliente</option>';
                     data.forEach(c => sel.innerHTML += `<option value="${esc(c.ID_CLI)}">${esc(c.NOM_CLI)} (${esc(c.ID_CLI)})</option>`);
-                });
+                })
+                .catch(() => falloCarga('id_cliente'));
 
-            fetch('/api/productos')
-                .then(res => res.json())
+            cargarLista('/api/productos')
                 .then(data => {
                     listaProductos = data;
                     const sel = document.getElementById('id_producto');
@@ -188,10 +203,10 @@
                         const precio = parseFloat(p.PREC_PRO) || 0;
                         sel.innerHTML += `<option value="${esc(p.ID_PRO)}">${esc(p.DESC_PRO)} ($${precio.toFixed(2)})</option>`;
                     });
-                });
+                })
+                .catch(() => falloCarga('id_producto'));
 
-            fetch('/api/plantas')
-                .then(res => res.json())
+            cargarLista('/api/plantas')
                 .then(data => {
                     listaPlantas = data;
                     const sel = document.getElementById('id_planta');
@@ -200,7 +215,8 @@
                         const precio = parseFloat(pl.PREC_PLANTA) || 0;
                         sel.innerHTML += `<option value="${esc(pl.ID_PLANTA)}">${esc(pl.NOM_COM || pl.NOM_CTFO)} ($${precio.toFixed(2)})</option>`;
                     });
-                });
+                })
+                .catch(() => falloCarga('id_planta'));
 
             cargarHistorialVentas();
 
@@ -258,6 +274,7 @@
                                     <th style="padding: 10px;">ID Venta</th>
                                     <th style="padding: 10px;">Cliente</th>
                                     <th style="padding: 10px;">Fecha</th>
+                                    <th style="padding: 10px;">Artículos</th>
                                     <th style="padding: 10px;">Pago</th>
                                     <th style="padding: 10px;">Total</th>
                                     <th style="padding: 10px;">Saldo Pendiente</th>
@@ -268,12 +285,13 @@
                     `;
 
                     ventas.forEach(v => {
-                        const fechaFormateada = new Date(v.FECHA_COMP).toLocaleString();
+                        const fechaFormateada = formatoFecha(v.FECHA_COMP);
                         tabla += `
                             <tr style="border-bottom: 1px solid #dee2e6;">
                                 <td style="padding: 10px;">${esc(v.ID_VEN)}</td>
                                 <td style="padding: 10px;">${esc(v.NOM_CLI)}</td>
                                 <td style="padding: 10px;">${fechaFormateada}</td>
+                                <td style="padding: 10px;">${esc([v.ID_PRO !== 'N/A' ? v.DESC_PRO + ' x' + (v.NUM_CAN ?? 0) : '', v.ID_PLANTA !== 'N/A' ? v.NOM_PLANTA + ' x' + (v.NUM_CAN_PLANT ?? 0) : ''].filter(Boolean).join(', ') || 'N/A')}</td>
                                 <td style="padding: 10px;">${esc(v.FORM_PAGO)}</td>
                                 <td style="padding: 10px; font-weight: bold;">$${parseFloat(v.TOT_PAGO).toFixed(2)}</td>
                                 <td style="padding: 10px;">$${parseFloat(v.SALDO_PAGO || 0).toFixed(2)}</td>
@@ -288,7 +306,7 @@
                     contenedor.innerHTML = tabla;
                 })
                 .catch(err => {
-                    document.getElementById('contenedor-historial').innerHTML = '<p style="color: red;">Error al obtener el historial.</p>';
+                    falloCarga('contenedor-historial');
                 });
         }
 
@@ -297,7 +315,7 @@
             if (!v) return;
 
             const cajeroActual = localStorage.getItem('usuarioLogueado') || 'Administrador';
-            const fechaFormateada = new Date(v.FECHA_COMP).toLocaleString();
+            const fechaFormateada = formatoFecha(v.FECHA_COMP);
 
             const contenido = `
                 <div class="ticket-box">
@@ -352,7 +370,7 @@
             if (modal) modal.style.display = 'flex';
         }
 
-        function realizarVenta(event) {
+        async function realizarVenta(event) {
             event.preventDefault();
 
             // Ocultar banner previo de error si existiera
@@ -361,6 +379,15 @@
 
             // Evitar envíos múltiples o simultáneos (CU-31 / CU-12)
             if (procesandoVenta) {
+                return;
+            }
+
+            // E91: existencias y precios al día antes de validar
+            try {
+                [listaProductos, listaPlantas] = await Promise.all([cargarLista('/api/productos'), cargarLista('/api/plantas')]);
+                calcularTotal();
+            } catch (e) {
+                mostrarAviso("Error de Servidor", "No se pudieron cargar los datos. Recargue la página.");
                 return;
             }
 
@@ -390,9 +417,8 @@
                 return;
             }
 
-            // Si el total es $0 con artículo seleccionado, muestra el modal (E11)
-            if (total <= 0) {
-                mostrarAviso("Validación de Venta", "El total de la venta debe ser mayor a 0");
+            if (!forma_pago) {
+                mostrarAviso("Validación de Venta", "Seleccione una forma de pago.");
                 return;
             }
 
@@ -456,7 +482,11 @@
                 btnProcesar.style.cursor = "not-allowed";
             }
 
-            const tokenTransaccion = 'TX-' + Date.now() + '-' + Math.random().toString(36).substring(2, 8);
+            const huellaVenta = JSON.stringify([id_cliente, id_producto, cant_producto, id_planta, cant_planta, forma_pago, total, saldo]);
+            if (!intentoVenta || intentoVenta.huella !== huellaVenta) {
+                intentoVenta = { huella: huellaVenta, token: 'TX-' + Date.now() + '-' + Math.random().toString(36).substring(2, 8) };
+            }
+            const tokenTransaccion = intentoVenta.token;
             const datos = { id_cliente, id_producto, cant_producto, id_planta, cant_planta, forma_pago, total, saldo, cajero, idempotency_key: tokenTransaccion };
 
             fetch('/api/ventas', {
@@ -481,6 +511,7 @@
                         verTicket(data.ticket.id_venta);
                         
                         // Limpiamos el formulario automáticamente después del éxito
+                        intentoVenta = null;
                         document.getElementById('formVenta').reset();
                         document.getElementById('total').value = '';
                     });

@@ -84,8 +84,8 @@
                 </div>
 
                 <div class="form-group">
-                    <label>Empleado Responsable:</label>
-                    <select id="id_emp" required>
+                    <label>Empleado Responsable (opcional: si lo deja vacío se asigna el empleado de su usuario):</label>
+                    <select id="id_emp">
                         <option value="">-- Seleccione un empleado --</option>
                     </select>
                 </div>
@@ -96,6 +96,15 @@
     </div>
 
     <!-- Modal Corporativo -->
+    <div id="modalSobrescribir" class="custom-modal">
+        <div class="custom-modal-content">
+            <h3>Reemplazar datos</h3>
+            <p>Ya escribió un trabajo o un costo. ¿Reemplazarlos con los del catálogo?</p>
+            <button type="button" id="btnSobrescribir">Sí, reemplazar</button>
+            <button type="button" onclick="document.getElementById('modalSobrescribir').style.display='none'">Conservar lo escrito</button>
+        </div>
+    </div>
+
     <div id="modalMensaje" class="custom-modal">
         <div class="custom-modal-content">
             <h3 id="tituloModal">Aviso del Sistema</h3>
@@ -108,16 +117,15 @@
         let esExito = false;
         let listaCatalogo = [];
 
-        // Detección de inyecciones SQL y etiquetas HTML peligrosas (CU-36 / V-01 / V-07)
 
         window.onload = function() {
             // Asignar fecha actual por defecto al campo de fecha
             const hoy = new Date().toISOString().split('T')[0];
-            document.getElementById('fecha_ejec').value = hoy;
+            // E94: fecha local de México, no UTC
+            document.getElementById('fecha_ejec').value = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Mexico_City' }).format(new Date());
 
             // Cargar clientes
-            fetch('/api/clientes')
-                .then(res => res.json())
+            cargarLista('/api/clientes')
                 .then(data => {
                     const sel = document.getElementById('id_cli');
                     sel.innerHTML = '<option value="">Seleccione un cliente</option>';
@@ -129,28 +137,26 @@
                         sel.innerHTML = '<option value="">No hay clientes registrados</option>';
                     }
                 })
-                .catch(err => console.error("Error cargando clientes:", err));
+                .catch(() => falloCarga('id_cli'));
 
             // Cargar Catálogo de Servicios para las recomendaciones
-            fetch('/api/catalogo-servicios')
-                .then(res => res.json())
+            cargarLista('/api/catalogo-servicios')
                 .then(data => {
                     listaCatalogo = data;
                     const sel = document.getElementById('catalogo_serv');
                     if(data && data.length > 0) {
                         data.forEach(s => {
-                            sel.innerHTML += `<option value="${esc(s.ID_CAT_SERV)}">${esc(s.NOM_SERV)} - $${s.COSTO_EST.toFixed(2)}</option>`;
+                            sel.innerHTML += `<option value="${esc(s.ID_CAT_SERV)}">${esc(s.NOM_SERV)} - $${(Number(s.COSTO_EST) || 0).toFixed(2)}</option>`;
                         });
                     }
                 })
-                .catch(err => console.error("Error cargando catálogo:", err));
+                .catch(() => falloCarga('catalogo_serv'));
 
             // Cargar empleados
-            fetch('/api/empleados')
-                .then(res => res.json())
+            cargarLista('/api/empleados')
                 .then(data => {
                     const sel = document.getElementById('id_emp');
-                    sel.innerHTML = '<option value="">-- Seleccione un empleado (Opcional) --</option>';
+                    sel.innerHTML = '<option value="">-- Asignar el empleado de mi usuario --</option>';
                     if(data && data.length > 0) {
                         data.forEach(e => {
                             sel.innerHTML += `<option value="${esc(e.ID_EMP)}">${esc(e.NOM_EMP)} (${esc(e.PUE_EMP || 'Empleado')})</option>`;
@@ -159,7 +165,7 @@
                         sel.innerHTML = '<option value="">Sin empleados registrados</option>';
                     }
                 })
-                .catch(err => console.error("Error cargando empleados:", err));
+                .catch(() => falloCarga('id_emp'));
         };
 
         function seleccionarServicioCatalogo() {
@@ -168,8 +174,19 @@
 
             const servEncontrado = listaCatalogo.find(s => s.ID_CAT_SERV === idCat);
             if(servEncontrado) {
-                document.getElementById('trabajo').value = servEncontrado.NOM_SERV;
-                document.getElementById('costo').value = servEncontrado.COSTO_EST.toFixed(2);
+                // E73: no sobreescribe lo ya escrito sin confirmación
+                const trabajo = document.getElementById('trabajo');
+                const costo = document.getElementById('costo');
+                const nuevoCosto = (Number(servEncontrado.COSTO_EST) || 0).toFixed(2);
+                const hayTexto = (trabajo.value.trim() && trabajo.value.trim() !== servEncontrado.NOM_SERV) || (costo.value.trim() && costo.value.trim() !== nuevoCosto);
+                const rellenar = () => { trabajo.value = servEncontrado.NOM_SERV; costo.value = nuevoCosto; };
+                if (!hayTexto) rellenar();
+                else {
+                    if (!trabajo.value.trim()) trabajo.value = servEncontrado.NOM_SERV;
+                    if (!costo.value.trim()) costo.value = nuevoCosto;
+                    document.getElementById('modalSobrescribir').style.display = 'flex';
+                    document.getElementById('btnSobrescribir').onclick = () => { rellenar(); document.getElementById('modalSobrescribir').style.display = 'none'; };
+                }
             }
         }
 
@@ -225,13 +242,6 @@
             if (!id_cli || !id_cli.trim()) {
                 document.getElementById('tituloModal').innerText = "Validación";
                 document.getElementById('textoModal').innerText = "El cliente es obligatorio.";
-                document.getElementById('modalMensaje').style.display = 'flex';
-                return;
-            }
-
-            if (!id_emp || !id_emp.trim()) {
-                document.getElementById('tituloModal').innerText = "Validación";
-                document.getElementById('textoModal').innerText = "El empleado responsable es obligatorio.";
                 document.getElementById('modalMensaje').style.display = 'flex';
                 return;
             }

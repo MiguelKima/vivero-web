@@ -107,26 +107,26 @@
 
                 <div class="form-group">
                     <label>Producto del Inventario (Opcional):</label>
-                    <select id="id_pro" onchange="calcularTotalPedido()">
+                    <select id="id_pro" onchange="cantidadInicial('num_can', this.value); calcularTotalPedido()">
                         <option value="">Ninguno / Seleccione producto</option>
                     </select>
                 </div>
 
                 <div class="form-group">
                     <label>Cantidad de Producto:</label>
-                    <input type="text" inputmode="numeric" data-numero="entero" id="num_can" value="1" oninput="calcularTotalPedido()">
+                    <input type="text" inputmode="numeric" data-numero="entero" id="num_can" value="" maxlength="6" oninput="calcularTotalPedido()">
                 </div>
 
                 <div class="form-group">
                     <label>Planta del Vivero (Opcional):</label>
-                    <select id="id_planta" onchange="calcularTotalPedido()">
+                    <select id="id_planta" onchange="cantidadInicial('num_can_plant', this.value); calcularTotalPedido()">
                         <option value="">Ninguna / Seleccione planta</option>
                     </select>
                 </div>
 
                 <div class="form-group">
                     <label>Cantidad de Plantas:</label>
-                    <input type="text" inputmode="numeric" data-numero="entero" id="num_can_plant" value="1" oninput="calcularTotalPedido()">
+                    <input type="text" inputmode="numeric" data-numero="entero" id="num_can_plant" value="" maxlength="6" oninput="calcularTotalPedido()">
                 </div>
 
                 <div class="form-group">
@@ -143,7 +143,13 @@
 
                 <div class="form-group">
                     <label>Tiempo Estimado de Entrega:</label>
-                    <input type="text" id="tiem_entrega" maxlength="50" required placeholder="Ej. 2 horas / 3 días">
+                    <div style="display: flex; gap: 8px;">
+                        <input type="text" inputmode="numeric" data-numero="entero" id="tiem_cantidad" maxlength="3" placeholder="Ej. 2" style="flex: 1;">
+                        <select id="tiem_unidad" style="flex: 1;">
+                            <option value="horas">Horas</option>
+                            <option value="días">Días</option>
+                        </select>
+                    </div>
                 </div>
 
                 <button type="submit">Registrar Pedido</button>
@@ -184,17 +190,25 @@
         let listaProductos = [];
         let listaPlantas = [];
         let pedidosGlobales = [];
+        let esExito = false;
+
+        function cantidadInicial(idCampo, articulo) {
+            const campo = document.getElementById(idCampo);
+            if (!articulo) campo.value = '';
+            else if (!campo.value || campo.value === '0') campo.value = '1';
+        }
 
         window.onload = function() {
             // Cargar clientes
-            fetch('/api/clientes').then(res => res.json()).then(data => {
+            cargarLista('/api/clientes').then(data => {
                 const sel = document.getElementById('id_cli');
                 sel.innerHTML = '<option value="">Seleccione un cliente</option>';
                 data.forEach(c => sel.innerHTML += `<option value="${esc(c.ID_CLI)}">${esc(c.NOM_CLI)} (${esc(c.ID_CLI)})</option>`);
-            });
+            })
+                .catch(() => falloCarga('id_cli'));
 
             // Cargar productos
-            fetch('/api/productos').then(res => res.json()).then(data => {
+            cargarLista('/api/productos').then(data => {
                 listaProductos = data;
                 const sel = document.getElementById('id_pro');
                 sel.innerHTML = '<option value="">Ninguno / Seleccione producto</option>';
@@ -202,10 +216,11 @@
                     const precio = parseFloat(p.PREC_PRO) || 0;
                     sel.innerHTML += `<option value="${esc(p.ID_PRO)}">${esc(p.DESC_PRO)} ($${precio.toFixed(2)})</option>`;
                 });
-            });
+            })
+                .catch(() => falloCarga('id_pro'));
 
             // Cargar plantas
-            fetch('/api/plantas').then(res => res.json()).then(data => {
+            cargarLista('/api/plantas').then(data => {
                 listaPlantas = data;
                 const sel = document.getElementById('id_planta');
                 sel.innerHTML = '<option value="">Ninguna / Seleccione planta</option>';
@@ -213,14 +228,19 @@
                     const precio = parseFloat(pl.PREC_PLANTA) || 0;
                     sel.innerHTML += `<option value="${esc(pl.ID_PLANTA)}">${esc(pl.NOM_COM || pl.NOM_CTFO)} ($${precio.toFixed(2)})</option>`;
                 });
-            });
+            })
+                .catch(() => falloCarga('id_planta'));
 
             // Cargar empleados (repartidores)
-            fetch('/api/empleados').then(res => res.json()).then(data => {
+            cargarLista('/api/empleados').then(data => {
                 const sel = document.getElementById('id_rep');
                 sel.innerHTML = '<option value="">Seleccione un repartidor</option>';
-                data.forEach(e => sel.innerHTML += `<option value="${esc(e.ID_EMP)}">${esc(e.NOM_EMP)} - ${esc(e.PUE_EMP)}</option>`);
-            });
+                // E76: solo personal con puesto de repartidor
+                const repartidores = data.filter(e => /repartidor/i.test(e.PUE_EMP || ''));
+                if (!repartidores.length) sel.innerHTML = '<option value="">No hay empleados con puesto Repartidor</option>';
+                repartidores.forEach(e => sel.innerHTML += `<option value="${esc(e.ID_EMP)}">${esc(e.NOM_EMP)} - ${esc(e.PUE_EMP)}</option>`);
+            })
+                .catch(() => falloCarga('id_rep'));
 
             cargarHistorialPedidos();
         };
@@ -282,7 +302,10 @@
                                 <tr style="background-color: #f1f3f5; text-align: left; border-bottom: 2px solid #dee2e6;">
                                     <th style="padding: 10px;">ID Pedido</th>
                                     <th style="padding: 10px;">Cliente</th>
+                                    <th style="padding: 10px;">Tipo</th>
                                     <th style="padding: 10px;">Envío</th>
+                                    <th style="padding: 10px;">Artículos</th>
+                                    <th style="padding: 10px;">Repartidor</th>
                                     <th style="padding: 10px;">Total</th>
                                     <th style="padding: 10px; text-align: center;">Ticket</th>
                                 </tr>
@@ -295,7 +318,10 @@
                             <tr style="border-bottom: 1px solid #dee2e6;">
                                 <td style="padding: 10px;">${esc(p.ID_PED)}</td>
                                 <td style="padding: 10px;">${esc(p.NOM_CLI)}</td>
+                                <td style="padding: 10px;">${esc(p.TIP_PED)}</td>
                                 <td style="padding: 10px;">${esc(p.TIP_ENV)}</td>
+                                <td style="padding: 10px;">${esc([p.NUM_CAN > 0 ? p.DESC_PRO + ' x' + p.NUM_CAN : '', p.NUM_CAN_PLANT > 0 ? p.NOM_PLANTA + ' x' + p.NUM_CAN_PLANT : ''].filter(Boolean).join(', ') || 'N/A')}</td>
+                                <td style="padding: 10px;">${esc(p.REPARTIDOR)}</td>
                                 <td style="padding: 10px; font-weight: bold;">$${parseFloat(p.TOT_PEDIDO).toFixed(2)}</td>
                                 <td style="padding: 10px; text-align: center;">
                                     <button type="button" onclick="verTicket('${escJs(p.ID_PED)}')" style="background-color: var(--secondary-color); padding: 6px 12px; font-size: 13px;">Ver Ticket</button>
@@ -308,7 +334,7 @@
                     contenedor.innerHTML = tabla;
                 })
                 .catch(err => {
-                    document.getElementById('contenedor-historial').innerHTML = '<p style="color: red;">Error al obtener el historial.</p>';
+                    falloCarga('contenedor-historial');
                 });
         }
 
@@ -465,8 +491,10 @@
                 return;
             }
 
-            const tiemEntrega = document.getElementById('tiem_entrega').value;
-            if (!tiemEntrega || !tiemEntrega.trim()) {
+            const cantidadTiempo = Number(document.getElementById('tiem_cantidad').value);
+            const unidadTiempo = document.getElementById('tiem_unidad').value;
+            const tiemEntrega = cantidadTiempo > 0 ? `${cantidadTiempo} ${cantidadTiempo === 1 ? unidadTiempo.slice(0, -1) : unidadTiempo}` : '';
+            if (!tiemEntrega) {
                 document.getElementById('tituloModal').innerText = "Validación";
                 document.getElementById('textoModal').innerText = "El tiempo estimado de entrega es obligatorio.";
                 document.getElementById('modalMensaje').style.display = 'flex';
@@ -486,7 +514,7 @@
                 id_planta: idPlanta || null,
                 num_can_plant: cantPlantFinal,
                 id_rep: document.getElementById('id_rep').value,
-                tiem_entrega: document.getElementById('tiem_entrega').value,
+                tiem_entrega: tiemEntrega,
                 tot_pedido: totalPedido
             };
 

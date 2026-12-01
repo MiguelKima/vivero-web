@@ -6,6 +6,7 @@ const path = require('path');
 const crypto = require('crypto');
 
 const app = express();
+app.set('trust proxy', 1); // Render antepone un proxy; necesario para conocer la IP de origen
 app.use(cors());
 app.use(express.json());
 
@@ -97,16 +98,52 @@ function verificarPassword(passwordIngresada, passwordAlmacenada) {
 
 // --- SESIÓN FIRMADA Y CONTROL DE ACCESO (RN-06 / RN-07 / RN-11 / RN-34 / RN-35) ---
 // La identidad y el rol salen del token y de la base de datos, nunca de lo que declare el navegador.
-const SECRETO_SESION = process.env.SESSION_SECRET
-    || crypto.createHash('sha256').update('vivero-sesion:' + (process.env.DATABASE_URL || crypto.randomBytes(32).toString('hex'))).digest('hex');
+// E46: el secreto de sesión es obligatorio y nunca se deriva de otra credencial
+if (!process.env.SESSION_SECRET || process.env.SESSION_SECRET.length < 32) {
+    console.error('FALTA SESSION_SECRET: defina en el entorno una cadena aleatoria de al menos 32 caracteres. El servidor no arrancará.');
+    process.exit(1);
+}
+const SECRETO_SESION = process.env.SESSION_SECRET;
 const DURACION_SESION_MS = 8 * 60 * 60 * 1000;
 
 function firmar(datos) {
     return crypto.createHmac('sha256', SECRETO_SESION).update(datos).digest('base64url');
 }
 
-function crearToken(username) {
-    const datos = Buffer.from(JSON.stringify({ u: username, exp: Date.now() + DURACION_SESION_MS })).toString('base64url');
+// La huella cambia si cambian la contraseña, el estado o la versión de sesión: el token anterior deja de valer (E46)
+function huellaSesion(passwordGuardada, estado, version) {
+    return firmar(`${String(passwordGuardada || '').trim()}|${esEstadoActivo(estado)}|${version || 0}`).slice(0, 22);
+}
+
+async function versionSesion(username) {
+    const r = await pool.query('SELECT ULTIMO AS "ULTIMO" FROM CONTADORES_ID WHERE PREFIJO = $1', ['SES:' + String(username).trim()]);
+    return Number(r.rows[0]?.ULTIMO) || 0;
+}
+
+async function invalidarSesiones(username) {
+    await pool.query(
+        'INSERT INTO CONTADORES_ID (PREFIJO, ULTIMO) VALUES ($1, 1) ON CONFLICT (PREFIJO) DO UPDATE SET ULTIMO = CONTADORES_ID.ULTIMO + 1',
+        ['SES:' + String(username).trim()]
+    );
+}
+
+// E46: 5 fallos seguidos bloquean 5 minutos (por usuario y dirección de origen)
+const MAX_FALLOS_LOGIN = 5;
+const BLOQUEO_LOGIN_MS = 5 * 60 * 1000;
+const intentosLogin = new Map();
+
+function registrarFalloLogin(clave) {
+    const previo = intentosLogin.get(clave) || { fallos: 0, hasta: 0 };
+    previo.fallos++;
+    if (previo.fallos >= MAX_FALLOS_LOGIN) {
+        previo.hasta = Date.now() + BLOQUEO_LOGIN_MS;
+        previo.fallos = 0;
+    }
+    intentosLogin.set(clave, previo);
+}
+
+function crearToken(username, huella) {
+    const datos = Buffer.from(JSON.stringify({ u: username, h: huella, exp: Date.now() + DURACION_SESION_MS })).toString('base64url');
     return `${datos}.${firmar(datos)}`;
 }
 
@@ -149,13 +186,17 @@ app.use('/api', async (req, res, next) => {
 
     try {
         const r = await pool.query(
-            'SELECT TRIM(USERNAME) AS "USERNAME", TRIM(ROL) AS "ROL", ID_EMP AS "ID_EMP", ESTADO AS "ESTADO" FROM USUARIOS WHERE TRIM(USERNAME) = $1',
+            'SELECT TRIM(USERNAME) AS "USERNAME", TRIM(ROL) AS "ROL", ID_EMP AS "ID_EMP", ESTADO AS "ESTADO", PASSWORD AS "PASSWORD" FROM USUARIOS WHERE TRIM(USERNAME) = $1',
             [sesion.u]
         );
         const usuario = r.rows[0];
         if (!usuario || !esEstadoActivo(usuario.ESTADO)) {
             return res.status(401).json({ exito: false, error: 'Su cuenta se encuentra inactiva o ya no existe (RN-11).' });
         }
+        if (sesion.h !== huellaSesion(usuario.PASSWORD, usuario.ESTADO, await versionSesion(usuario.USERNAME))) {
+            return res.status(401).json({ exito: false, error: 'La sesión dejó de ser válida. Inicie sesión de nuevo.' });
+        }
+        delete usuario.PASSWORD;
         req.usuario = usuario;
     } catch (err) {
         console.error('Error al validar la sesión:', err.message);
@@ -174,7 +215,7 @@ app.use('/api', async (req, res, next) => {
 // --- LONGITUDES MÁXIMAS Y CAMPOS OBLIGATORIOS (RN-12 / RN-19, script SQL 22.1) ---
 const LONGITUDES = {
     TIP_SUM: 100, NOM_PROV: 150, RFC_PROV: 20, DIR_PROV: 250, CON_PROV: 150, PRO_PROV: 250,
-    NOM_CLI: 150, DIR_CLI: 250, TEL_CLI: 20, COR_CLI: 150, PREF_CLI: 250,
+    NOM_CLI: 150, DIR_CLI: 250, TEL_CLI: 20, COR_CLI: 150, PREF_CLI: 250, COM_CLI: 1000, DESC_SERV: 1000,
     TIP_EMP: 50, CURP_EMP: 20, NOM_EMP: 150, DIR_EMP: 250, PUE_EMP: 80, HOR_EMP: 50,
     NOM_SERV: 150, TIP_PRO: 80, DESC_PRO: 200, TIP_PLANTA: 80, NOM_CTFO: 150, NOM_COM: 150, TAM_PLANT: 50,
     USERNAME: 80, DIR_ENVIO: 250, TIEM_ENTREGA: 50, TRAB_REAL: 200
@@ -204,6 +245,217 @@ app.use('/api', (req, res, next) => {
     next();
 });
 
+// --- REGLAS DE NEGOCIO COMPARTIDAS ---
+const MAX_STOCK = 999999;
+const MAX_TAMANO = 99999;
+// E42 / E43: solo las 10 tablas de negocio, cada una con su única columna ID y sus columnas editables
+const TABLAS_NEGOCIO = {
+    PROVEEDORES: { id: 'ID_PROV', columnas: ['TIP_SUM', 'NOM_PROV', 'RFC_PROV', 'DIR_PROV', 'CON_PROV', 'PRO_PROV'] },
+    CLIENTES: { id: 'ID_CLI', columnas: ['NOM_CLI', 'DIR_CLI', 'TEL_CLI', 'COR_CLI', 'COM_CLI', 'PREF_CLI'] },
+    EMPLEADOS: { id: 'ID_EMP', columnas: ['TIP_EMP', 'CURP_EMP', 'NOM_EMP', 'DIR_EMP', 'PUE_EMP', 'HOR_EMP', 'SUE_EMP', 'INI_ALTA', 'FIN_ALTA'] },
+    PRODUCTOS: { id: 'ID_PRO', columnas: ['TIP_PRO', 'DESC_PRO', 'STOCK_PRO', 'PREC_PRO', 'ID_PROV'] },
+    PLANTAS: { id: 'ID_PLANTA', columnas: ['TIP_PLANTA', 'NOM_CTFO', 'NOM_COM', 'TAM_PLANT', 'STOCK_PLANT', 'PROV_PLANT', 'PREC_PLANTA'] },
+    USUARIOS: { id: 'ID_USUARIO', columnas: ['USERNAME', 'PASSWORD', 'ROL', 'ID_EMP', 'ESTADO'] },
+    PEDIDOS: { id: 'ID_PED', columnas: ['TIP_PED', 'TIP_ENV', 'DIR_ENVIO', 'ID_CLI', 'ID_PRO', 'NUM_CAN', 'ID_PLANTA', 'NUM_CAN_PLANT', 'ID_REP', 'TIEM_ENTREGA', 'TOT_PEDIDO'] },
+    VENTAS: { id: 'ID_VEN', columnas: ['ID_CLI', 'ID_PRO', 'ID_PLANTA', 'FECHA_COMP', 'FORM_PAGO', 'TOT_PAGO', 'SALDO_PAGO', 'NUM_CAN', 'NUM_CAN_PLANT'] },
+    SERVICIOS: { id: 'ID_SERV', columnas: ['ID_CLI', 'TRAB_REAL', 'FECHA_EJEC', 'COSTO_SERV', 'ID_EMP'] },
+    CAT_SERVICIOS: { id: 'ID_CAT_SERV', columnas: ['NOM_SERV', 'DESC_SERV', 'COSTO_EST'] }
+};
+
+function redondear(n) {
+    return Math.round((Number(n) + Number.EPSILON) * 100) / 100;
+}
+
+function mayusculas(fila) {
+    return Object.fromEntries(Object.entries(fila || {}).map(([k, v]) => [k.toUpperCase(), v]));
+}
+
+function mismoValor(nuevo, guardado) {
+    const a = String(nuevo ?? '').trim();
+    if (guardado instanceof Date) {
+        const d = n => String(n).padStart(2, '0');
+        const dia = `${guardado.getFullYear()}-${d(guardado.getMonth() + 1)}-${d(guardado.getDate())}`;
+        return a === dia || a === `${dia} ${d(guardado.getHours())}:${d(guardado.getMinutes())}:${d(guardado.getSeconds())}`;
+    }
+    const b = String(guardado ?? '').trim();
+    if (a === b) return true;
+    return typeof guardado === 'number' || /^-?\d+\.\d+$/.test(b) ? a !== '' && Number(a) === Number(b) : false;
+}
+
+// E77: tiempo de entrega = número + unidad
+function esTiempoEntregaValido(valor) {
+    return /^[1-9]\d{0,2} (hora|horas|día|días)$/.test(String(valor || '').trim());
+}
+
+// E76: solo empleados con puesto de repartidor
+function esPuestoRepartidor(puesto) {
+    return /repartidor/i.test(String(puesto || ''));
+}
+
+// E61: REGLA ÚNICA — el precio $0 es válido, por lo tanto ventas y pedidos con total $0.00 también lo son.
+// El total siempre es precio x cantidad calculado en el servidor (E45).
+async function calcularTotalArticulos(idPro, cantPro, idPlanta, cantPlanta) {
+    let total = 0;
+    if (idPro) {
+        const r = await pool.query('SELECT PREC_PRO AS "PREC_PRO" FROM PRODUCTOS WHERE TRIM(ID_PRO) = TRIM($1)', [idPro]);
+        total += (Number(r.rows[0]?.PREC_PRO) || 0) * (Number(cantPro) || 0);
+    }
+    if (idPlanta) {
+        const r = await pool.query('SELECT PREC_PLANTA AS "PREC_PLANTA" FROM PLANTAS WHERE TRIM(ID_PLANTA) = TRIM($1)', [idPlanta]);
+        total += (Number(r.rows[0]?.PREC_PLANTA) || 0) * (Number(cantPlanta) || 0);
+    }
+    return redondear(total);
+}
+
+async function buscarRegistro(tabla, id) {
+    const col = TABLAS_NEGOCIO[tabla].id;
+    const extra = tabla === 'USUARIOS' ? ' OR TRIM(USERNAME) = TRIM($1)' : '';
+    const r = await pool.query(`SELECT * FROM ${tabla} WHERE TRIM(${col}) = TRIM($1)${extra}`, [String(id)]);
+    return r.rows[0] ? mayusculas(r.rows[0]) : null;
+}
+
+// Devuelve el mensaje de error de una edición, o null. "campos" usa nombres de columna en mayúsculas.
+async function validarEdicion(tabla, actual, campos) {
+    const trae = c => Object.prototype.hasOwnProperty.call(campos, c);
+    const texto = v => String(v ?? '').trim();
+    const cambia = c => trae(c) && texto(campos[c]) !== texto(actual[c]);
+    const idPropio = actual[TABLAS_NEGOCIO[tabla].id];
+
+    // E44: el administrador principal no se desactiva ni se degrada
+    if (tabla === 'USUARIOS' && (texto(actual.ID_USUARIO).toUpperCase() === 'USR-001' || texto(actual.USERNAME).toLowerCase() === 'admin')) {
+        const desactiva = trae('ESTADO') && texto(campos.ESTADO) !== '' && texto(campos.ESTADO).toLowerCase() !== 'activo';
+        const degrada = trae('ROL') && texto(campos.ROL) !== '' && !esRolAdmin(campos.ROL);
+        if (desactiva || degrada) return 'No se puede desactivar ni degradar al administrador principal (RN-34).';
+    }
+
+    // E49: mismos duplicados que rechaza el alta (el nombre de empleado queda fuera: decisión pendiente E65)
+    const UNICOS = {
+        CLIENTES: ['NOM_CLI', 'El cliente'], PRODUCTOS: ['DESC_PRO', 'El producto'], PLANTAS: ['NOM_CTFO', 'La planta'],
+        PROVEEDORES: ['NOM_PROV', 'El proveedor'], CAT_SERVICIOS: ['NOM_SERV', 'El servicio de catálogo']
+    };
+    if (UNICOS[tabla]) {
+        const [col, etiqueta] = UNICOS[tabla];
+        if (cambia(col) && texto(campos[col]) !== '') {
+            const r = await pool.query(
+                `SELECT COUNT(*) AS "total" FROM ${tabla} WHERE TRIM(LOWER(${col})) = TRIM(LOWER($1)) AND TRIM(${TABLAS_NEGOCIO[tabla].id}) <> TRIM($2)`,
+                [texto(campos[col]), String(idPropio)]
+            );
+            if (parseInt(r.rows[0]?.total, 10) > 0) return `${etiqueta} "${texto(campos[col])}" ya se encuentra registrado.`;
+        }
+    }
+
+    // E50: el proveedor de una planta debe existir y es obligatorio
+    if (tabla === 'PLANTAS' && trae('PROV_PLANT') && cambia('PROV_PLANT')) {
+        if (!texto(campos.PROV_PLANT)) return 'El proveedor es obligatorio.';
+        const r = await pool.query('SELECT 1 FROM PROVEEDORES WHERE TRIM(ID_PROV) = TRIM($1)', [texto(campos.PROV_PLANT)]);
+        if (!r.rows.length) return 'El proveedor seleccionado no existe en el sistema.';
+    }
+
+    // E64 / E92: topes de existencias y tamaño
+    for (const col of ['STOCK_PRO', 'STOCK_PLANT']) {
+        if (trae(col) && aNumero(campos[col]) > MAX_STOCK) return `El stock no puede exceder ${MAX_STOCK} unidades.`;
+    }
+    if (tabla === 'PLANTAS' && cambia('TAM_PLANT') && texto(campos.TAM_PLANT) !== '' && !(aNumero(campos.TAM_PLANT) >= 0 && aNumero(campos.TAM_PLANT) <= MAX_TAMANO)) {
+        return `El tamaño de la planta debe ser un número entre 0 y ${MAX_TAMANO}.`;
+    }
+
+    if (!['PEDIDOS', 'VENTAS', 'SERVICIOS'].includes(tabla)) return null;
+
+    // E52: las referencias que cambian deben existir
+    const REFERENCIAS = {
+        ID_CLI: ['CLIENTES', 'ID_CLI', 'El cliente'], ID_PRO: ['PRODUCTOS', 'ID_PRO', 'El producto'],
+        ID_PLANTA: ['PLANTAS', 'ID_PLANTA', 'La planta'], ID_EMP: ['EMPLEADOS', 'ID_EMP', 'El empleado'],
+        ID_REP: ['EMPLEADOS', 'ID_EMP', 'El repartidor']
+    };
+    for (const [col, [t, idCol, etiqueta]] of Object.entries(REFERENCIAS)) {
+        if (!cambia(col)) continue;
+        if (!texto(campos[col])) {
+            if (col === 'ID_CLI' || col === 'ID_EMP') return `${etiqueta} es obligatorio.`;
+            continue;
+        }
+        const r = await pool.query(`SELECT * FROM ${t} WHERE TRIM(${idCol}) = TRIM($1)`, [texto(campos[col])]);
+        if (!r.rows.length) return `${etiqueta} "${texto(campos[col])}" no existe en el sistema.`;
+        if (col === 'ID_REP' && !esPuestoRepartidor(mayusculas(r.rows[0]).PUE_EMP)) return 'El empleado seleccionado no tiene el puesto de Repartidor.';
+    }
+
+    if (tabla === 'PEDIDOS') {
+        if (cambia('TIP_PED') && !['Mayoreo', 'Menudeo'].includes(texto(campos.TIP_PED))) return 'El tipo de pedido debe ser una de las opciones permitidas: Mayoreo o Menudeo.';
+        if (cambia('TIP_ENV') && !['A domicilio', 'Recogida en tienda'].includes(texto(campos.TIP_ENV))) return 'El tipo de envío debe ser una de las opciones permitidas: A domicilio o Recogida en tienda.';
+        if (cambia('TIEM_ENTREGA') && !esTiempoEntregaValido(campos.TIEM_ENTREGA)) return 'El tiempo de entrega debe ser un número seguido de horas o días (ejemplo: 2 días).';
+    }
+
+    if (tabla === 'VENTAS' && cambia('FECHA_COMP')) {
+        const m = texto(campos.FECHA_COMP).match(/^(\d{4}-\d{2}-\d{2})([ T]([01]\d|2[0-3]):[0-5]\d(:[0-5]\d(\.\d+)?)?Z?)?$/);
+        if (!m || !esFechaValida(m[1])) return 'La fecha de venta es inválida (debe ser una fecha existente en formato YYYY-MM-DD).';
+    }
+
+    if (tabla === 'SERVICIOS') return null;
+
+    // E45 / E51 / E52: artículos, cantidades, stock y total
+    const totalCol = tabla === 'VENTAS' ? 'TOT_PAGO' : 'TOT_PEDIDO';
+    if (trae(totalCol) && !(aNumero(campos[totalCol]) >= 0)) return 'El total debe ser un valor numérico mayor o igual a 0.';
+    const final = c => (trae(c) ? texto(campos[c]) : texto(actual[c]));
+    let cambianArticulos = false;
+    for (const [idCol, canCol, t, stockCol, etiqueta] of [
+        ['ID_PRO', 'NUM_CAN', 'PRODUCTOS', 'STOCK_PRO', 'producto'],
+        ['ID_PLANTA', 'NUM_CAN_PLANT', 'PLANTAS', 'STOCK_PLANT', 'planta']
+    ]) {
+        const cambiaCantidad = cambia(canCol) && Number(final(canCol)) !== Number(actual[canCol] || 0);
+        if (!cambia(idCol) && !cambiaCantidad) continue;
+        cambianArticulos = true;
+        if (!final(idCol)) continue;
+        const cantidad = aNumero(final(canCol));
+        if (!Number.isInteger(cantidad) || cantidad <= 0) return `La cantidad de ${etiqueta} debe ser un número entero mayor que 0.`;
+        const r = await pool.query(`SELECT ${stockCol} AS "STOCK" FROM ${t} WHERE TRIM(${idCol}) = TRIM($1)`, [final(idCol)]);
+        const stock = Number(r.rows[0]?.STOCK) || 0;
+        if (cantidad > stock) return `La cantidad solicitada (${cantidad}) excede el stock disponible (${stock}).`;
+    }
+    if (cambianArticulos && !final('ID_PRO') && !final('ID_PLANTA')) return 'Debe conservar al menos un producto o una planta.';
+
+    const cambiaTotal = trae(totalCol) && redondear(campos[totalCol]) !== redondear(actual[totalCol] || 0);
+    if (cambianArticulos || cambiaTotal) {
+        const calculado = await calcularTotalArticulos(
+            final('ID_PRO'), final('ID_PRO') ? final('NUM_CAN') : 0,
+            final('ID_PLANTA'), final('ID_PLANTA') ? final('NUM_CAN_PLANT') : 0
+        );
+        const enviado = trae(totalCol) ? redondear(campos[totalCol]) : redondear(actual[totalCol] || 0);
+        if (Math.abs(enviado - calculado) > 0.004) return `El total (${enviado.toFixed(2)}) no coincide con el calculado según precios y cantidades (${calculado.toFixed(2)}).`;
+    }
+    return null;
+}
+
+// E48 / E44 / E49 / E50 en los PUT individuales: 404 si no existe y mismas reglas que /api/actualizar
+const ENTIDAD_POR_RUTA = { clientes: 'CLIENTES', proveedores: 'PROVEEDORES', empleados: 'EMPLEADOS', productos: 'PRODUCTOS', plantas: 'PLANTAS', usuarios: 'USUARIOS' };
+const ALIAS_PUT = {
+    PRODUCTOS: { PRECIO: 'PREC_PRO' }, PLANTAS: { PRECIO: 'PREC_PLANTA', STOCK: 'STOCK_PLANT' },
+    EMPLEADOS: { SUELDO: 'SUE_EMP' }, PROVEEDORES: { CORREO: 'CON_PROV', COR_PROV: 'CON_PROV' }
+};
+
+app.use('/api', async (req, res, next) => {
+    if (req.method !== 'PUT') return next();
+    const [, ruta, id, resto] = req.path.split('/');
+    const tabla = ENTIDAD_POR_RUTA[String(ruta || '').toLowerCase()];
+    if (!tabla || !id) return next();
+    try {
+        const actual = await buscarRegistro(tabla, decodeURIComponent(id));
+        if (!actual) return res.status(404).json({ exito: false, error: 'Registro no encontrado.' });
+        const campos = {};
+        for (const [k, v] of Object.entries(req.body || {})) {
+            const col = k.toUpperCase();
+            campos[(ALIAS_PUT[tabla] || {})[col] || col] = v;
+        }
+        // /usuarios/:id/estado también acepta sinónimos de Inactivo
+        if (resto === 'estado') campos.ESTADO = normalizarEstado(campos.ESTADO) || campos.ESTADO;
+        const error = await validarEdicion(tabla, actual, campos);
+        if (error) return res.status(400).json({ exito: false, error });
+        req.registroActual = actual;
+        next();
+    } catch (err) {
+        console.error('Error al validar la edición:', err.message);
+        res.status(500).json({ exito: false, error: 'No se pudo validar la edición.' });
+    }
+});
+
 // --- API BACKEND ---
 
 // Login con validación de estado Activo / Inactivo y Hash Criptográfico (RN-41 / N10 / CU-5 / V-01)
@@ -218,20 +470,26 @@ app.post('/api/login', async (req, res) => {
         const usernameLimpio = String(username).trim();
         const passwordIngresada = String(password).trim();
 
+        const claveIntento = `${usernameLimpio}|${req.ip}`;
+        const bloqueo = intentosLogin.get(claveIntento);
+        if (bloqueo && bloqueo.hasta > Date.now()) {
+            const minutos = Math.ceil((bloqueo.hasta - Date.now()) / 60000);
+            return res.status(429).json({ exito: false, error: `Demasiados intentos fallidos. Intente de nuevo en ${minutos} minuto(s).` });
+        }
+
         const result = await pool.query(`
-            SELECT 
+            SELECT
                 TRIM(ID_USUARIO) AS "ID_USUARIO",
                 TRIM(USERNAME) AS "USERNAME", 
                 TRIM(PASSWORD) AS "PASSWORD", 
                 TRIM(ROL) AS "ROL", 
                 COALESCE(ESTADO, 'Activo') AS "ESTADO" 
             FROM USUARIOS 
-            WHERE (TRIM(USERNAME) = $1 
-               OR (LOWER(TRIM($1)) = 'aux_externo_w' AND LOWER(TRIM(USERNAME)) = 'mlopez_w')
-               OR (LOWER(TRIM($1)) = 'mlopez_w' AND LOWER(TRIM(USERNAME)) = 'aux_externo_w'))
+            WHERE TRIM(USERNAME) = $1
         `, [usernameLimpio]);
 
         if (result.rows.length === 0) {
+            registrarFalloLogin(claveIntento);
             return res.json({ exito: false, error: 'Usuario o contraseña incorrectos.' });
         }
 
@@ -239,6 +497,7 @@ app.post('/api/login', async (req, res) => {
         const esPasswordValida = verificarPassword(passwordIngresada, usuario.PASSWORD);
 
         if (!esPasswordValida) {
+            registrarFalloLogin(claveIntento);
             return res.json({ exito: false, error: 'Usuario o contraseña incorrectos.' });
         }
 
@@ -247,6 +506,7 @@ app.post('/api/login', async (req, res) => {
             try {
                 const nuevoHash = hashearPassword(passwordIngresada);
                 await pool.query('UPDATE USUARIOS SET PASSWORD = $1 WHERE ID_USUARIO = $2 OR USERNAME = $3', [nuevoHash, usuario.ID_USUARIO, usuario.USERNAME]);
+                usuario.PASSWORD = nuevoHash;
                 console.log(`Contraseña de ${usuario.USERNAME} migrada automáticamente a hash seguro PBKDF2 (RN-41 / N10).`);
             } catch (migErr) {
                 console.error('Aviso al migrar contraseña legada:', migErr.message);
@@ -259,11 +519,18 @@ app.post('/api/login', async (req, res) => {
                 error: 'Su cuenta se encuentra inactiva. Comuníquese con el administrador del sistema.' 
             });
         }
-        res.json({ exito: true, token: crearToken(usuario.USERNAME), usuario: { USERNAME: usuario.USERNAME, ROL: usuario.ROL } });
+        intentosLogin.delete(claveIntento);
+        const huella = huellaSesion(usuario.PASSWORD, usuario.ESTADO, await versionSesion(usuario.USERNAME));
+        res.json({ exito: true, token: crearToken(usuario.USERNAME, huella), usuario: { USERNAME: usuario.USERNAME, ROL: usuario.ROL } });
     } catch (err) {
         console.error('Error en login:', err.message, err.detail);
         res.status(500).json({ error: 'Error del servidor: ' + err.message });
     }
+});
+
+// Identidad verificada de la sesión: la interfaz no confía en datos editables del navegador (E79)
+app.get('/api/sesion', (req, res) => {
+    res.json({ exito: true, usuario: req.usuario.USERNAME, rol: req.usuario.ROL });
 });
 
 // Obtener Plantas
@@ -276,10 +543,7 @@ app.get('/api/plantas', async (req, res) => {
                 NOM_CTFO AS "NOM_CTFO", 
                 NOM_COM AS "NOM_COM", 
                 COALESCE(TAM_PLANT, '') AS "TAM_PLANT", 
-                CASE 
-                    WHEN STOCK_PLANT IS NULL THEN NULL 
-                    ELSE GREATEST(STOCK_PLANT, 0) 
-                END AS "STOCK_PLANT", 
+                GREATEST(COALESCE(STOCK_PLANT, 0), 0) AS "STOCK_PLANT", 
                 COALESCE(PROV_PLANT, '') AS "PROV_PLANT", 
                 CASE 
                     WHEN PREC_PLANTA IS NULL THEN NULL 
@@ -302,13 +566,7 @@ app.get('/api/proveedores', async (req, res) => {
                 ID_PROV AS "ID_PROV", 
                 NOM_PROV AS "NOM_PROV",
                 COALESCE(TIP_SUM, '') AS "TIP_SUM",
-                COALESCE(
-                    CASE 
-                        WHEN RFC_PROV IS NULL OR TRIM(RFC_PROV) = '' OR UPPER(TRIM(RFC_PROV)) = 'N/A' OR RFC_PROV !~ '^[A-Za-zÑñ&]{3,4}[0-9]{6}[A-Za-z0-9]{3}$' THEN NULL 
-                        ELSE TRIM(RFC_PROV) 
-                    END, 
-                    ''
-                ) AS "RFC_PROV",
+                COALESCE(TRIM(RFC_PROV), '') AS "RFC_PROV",
                 COALESCE(DIR_PROV, '') AS "DIR_PROV",
                 COALESCE(CON_PROV, '') AS "CON_PROV",
                 COALESCE(PRO_PROV, '') AS "PRO_PROV"
@@ -401,10 +659,7 @@ app.get('/api/productos', async (req, res) => {
                 ID_PRO AS "ID_PRO", 
                 COALESCE(TIP_PRO, '') AS "TIP_PRO", 
                 DESC_PRO AS "DESC_PRO", 
-                CASE 
-                    WHEN STOCK_PRO IS NULL THEN NULL 
-                    ELSE GREATEST(STOCK_PRO, 0) 
-                END AS "STOCK_PRO", 
+                GREATEST(COALESCE(STOCK_PRO, 0), 0) AS "STOCK_PRO", 
                 CASE 
                     WHEN PREC_PRO IS NULL THEN NULL 
                     ELSE ROUND(CAST(GREATEST(PREC_PRO, 0) AS NUMERIC), 2)::float 
@@ -433,7 +688,7 @@ app.get('/api/servicios', async (req, res) => {
                 END AS "COSTO_SERV" 
             FROM SERVICIOS 
             WHERE COSTO_SERV IS NULL OR COSTO_SERV >= 0
-            ORDER BY ID_SERV
+            ORDER BY NULLIF(REGEXP_REPLACE(ID_SERV, '[^0-9]', '', 'g'), '')::bigint
         `);
         res.json(result.rows);
     } catch (err) {
@@ -461,11 +716,11 @@ function responderErrorPostgres(res, err, idPropuesto, mensajePorDefecto, logPre
         const errorMsg = idColision 
             ? `El identificador ${idColision} ya existe en el sistema` 
             : 'El identificador ya existe en el sistema';
-        return res.status(500).json({ exito: false, error: errorMsg });
+        return res.status(409).json({ exito: false, error: errorMsg });
     }
 
     if (codigo === '23503') {
-        return res.status(500).json({ exito: false, error: 'La referencia no existe' });
+        return res.status(400).json({ exito: false, error: 'La referencia no existe' });
     }
 
     if (codigo === '22001') {
@@ -473,7 +728,11 @@ function responderErrorPostgres(res, err, idPropuesto, mensajePorDefecto, logPre
     }
 
     if (codigo === '23502') {
-        return res.status(500).json({ exito: false, error: 'Falta un campo obligatorio' });
+        return res.status(400).json({ exito: false, error: 'Falta un campo obligatorio' });
+    }
+
+    if (codigo === '22003') {
+        return res.status(400).json({ exito: false, error: 'Un número excede el límite permitido.' });
     }
 
     if (codigo === '22008' || codigo === '22007') {
@@ -738,39 +997,42 @@ async function verificarAccesoAdmin(req, res) {
     return true;
 }
 
-// Generar el siguiente ID sin colisiones (E1): MAX + 1 con bucle,
-// nunca COUNT(*) + 1, porque COUNT no coincide con el máximo si hay huecos.
+// IDs: MAX+1 (E1) respaldado por un contador que nunca baja al borrar (E98)
 async function generarSiguienteId(tabla, columnaId, prefijo) {
-    const res = await pool.query(
-        `SELECT TRIM(${columnaId}) AS "id" FROM ${tabla} WHERE ${columnaId} IS NOT NULL`
-    );
-    let maxId = 0;
-    for (const row of res.rows) {
-        const rawId = row.id || (row && Object.values(row)[0]);
-        if (rawId) {
-            const match = String(rawId).match(/(\d+)/);
-            if (match) {
-                const num = parseInt(match[1], 10);
-                if (!isNaN(num) && num > maxId) maxId = num;
-            }
-        }
+    const res = await pool.query(`SELECT TRIM(${columnaId}) AS "id" FROM ${tabla} WHERE ${columnaId} IS NOT NULL`);
+    const filas = [...res.rows];
+    if (tabla === 'USUARIOS') {
+        // La bitácora recuerda usuarios ya borrados: sus IDs tampoco se reutilizan
+        const aud = await pool.query(`SELECT ID_USUARIO_AFECTADO AS "id" FROM AUDITORIA_USUARIOS WHERE ID_USUARIO_AFECTADO LIKE 'USR-%'`);
+        filas.push(...aud.rows);
     }
-    let nextNum = maxId + 1;
-    let id = prefijo + '-' + String(nextNum).padStart(3, '0');
-    // Bucle anti-colisión: por si otro registro se creó entre el SELECT y el INSERT.
+    let maxId = 0;
+    for (const row of filas) {
+        const match = String(row.id || '').match(/(\d+)/);
+        if (match) maxId = Math.max(maxId, parseInt(match[1], 10));
+    }
     while (true) {
-        const check = await pool.query(
-            `SELECT COUNT(*) AS "total" FROM ${tabla} WHERE TRIM(${columnaId}) = TRIM($1)`,
-            [id]
+        const sig = await pool.query(
+            `INSERT INTO CONTADORES_ID (PREFIJO, ULTIMO) VALUES ($1, $2::int + 1)
+             ON CONFLICT (PREFIJO) DO UPDATE SET ULTIMO = GREATEST(CONTADORES_ID.ULTIMO, $2::int) + 1
+             RETURNING ULTIMO AS "ULTIMO"`,
+            [prefijo, maxId]
         );
+        const id = prefijo + '-' + String(sig.rows[0].ULTIMO).padStart(3, '0');
+        const check = await pool.query(`SELECT COUNT(*) AS "total" FROM ${tabla} WHERE TRIM(${columnaId}) = TRIM($1)`, [id]);
         if (parseInt(check.rows[0]?.total, 10) === 0) return id;
-        nextNum++;
-        id = prefijo + '-' + String(nextNum).padStart(3, '0');
     }
 }
 
 // Sistema de Auditoría y Bitácora de Operaciones de Usuarios (N9)
-async function registrarAuditoria(req, accion, idUsuarioAfectado, datosAnteriores, datosNuevos) {
+function ocultarSecretos(datos) {
+    if (!datos || typeof datos !== 'object') return datos;
+    return Object.fromEntries(Object.entries(datos).map(([k, v]) => [k, /password|contrase/i.test(k) ? 'contraseña cambiada' : v]));
+}
+
+async function registrarAuditoria(req, accion, idUsuarioAfectado, datosAnterioresOriginales, datosNuevosOriginales) {
+    const datosAnteriores = ocultarSecretos(datosAnterioresOriginales);
+    const datosNuevos = ocultarSecretos(datosNuevosOriginales);
     try {
         const usuarioResponsable = obtenerUsuarioSolicitante(req) || 'Administrador';
         const origen = req.ip || req.headers['x-forwarded-for'] || req.originalUrl || 'Web';
@@ -1002,12 +1264,6 @@ app.post('/api/productos', async (req, res) => {
                     error: 'El precio del producto excede el límite permitido (máximo 99,999,999.99).'
                 });
             }
-            if (numPrecio > MAX_MONTO_PERMITIDO) {
-                return res.status(400).json({
-                    exito: false,
-                    error: 'El precio de la planta excede el límite permitido (máximo 99,999,999.99).'
-                });
-            }
             precioFinal = Math.round((numPrecio + Number.EPSILON) * 100) / 100;
         }
 
@@ -1019,6 +1275,9 @@ app.post('/api/productos', async (req, res) => {
                     exito: false,
                     error: 'El stock del producto debe ser un número entero mayor o igual a 0 (RN-17).'
                 });
+            }
+            if (numStock > MAX_STOCK) {
+                return res.status(400).json({ exito: false, error: `El stock del producto no puede exceder ${MAX_STOCK} unidades.` });
             }
             stockFinal = numStock;
         }
@@ -1076,7 +1335,7 @@ app.post('/api/plantas', async (req, res) => {
         const comunLimpio = comun.trim();
         const tipoFinal = tipo && typeof tipo === 'string' && tipo.trim() ? tipo.trim() : null;
         const tamanoFinal = (tamano !== undefined && tamano !== null && String(tamano).trim() !== '') ? aNumero(tamano) : null;
-        if (tamanoFinal !== null && !(tamanoFinal >= 0)) {
+        if (tamanoFinal !== null && !(tamanoFinal >= 0 && tamanoFinal <= MAX_TAMANO)) {
             return res.status(400).json({ exito: false, error: 'El tamaño de la planta solo acepta valores numéricos mayores o iguales a 0.' });
         }
 
@@ -1088,6 +1347,9 @@ app.post('/api/plantas', async (req, res) => {
                     exito: false,
                     error: 'El stock de la planta debe ser un número entero mayor o igual a 0 (RN-17).'
                 });
+            }
+            if (numStock > MAX_STOCK) {
+                return res.status(400).json({ exito: false, error: `El stock de la planta no puede exceder ${MAX_STOCK} unidades.` });
             }
             stockFinal = numStock;
         }
@@ -1198,6 +1460,10 @@ app.post('/api/servicios', async (req, res) => {
 
         const { id_serv, id_cli, trabajo, trab_real, trabalho, fecha_ejec, fecha, costo, costo_serv, id_emp } = req.body || {};
 
+        if (id_serv !== undefined && id_serv !== null && String(id_serv).trim() !== '') {
+            return res.status(400).json({ exito: false, error: 'El ID del servicio lo genera el sistema; no se debe enviar.' });
+        }
+
         const trabajoEntrada = trabajo || trab_real || trabalho || req.body?.TRAB_REAL || req.body?.desc_serv || req.body?.descripcion;
         if (!trabajoEntrada || typeof trabajoEntrada !== 'string' || !trabajoEntrada.trim() || !esNombreValido(trabajoEntrada)) {
             return res.status(400).json({ 
@@ -1305,19 +1571,7 @@ app.post('/api/servicios', async (req, res) => {
             });
         }
 
-        id_servicio = id_serv && typeof id_serv === 'string' && id_serv.trim() ? id_serv.trim() : null;
-        if (!id_servicio) {
-            const lastServ = await pool.query('SELECT ID_SERV AS "ID_SERV" FROM SERVICIOS ORDER BY LENGTH(ID_SERV) DESC, ID_SERV DESC LIMIT 1');
-            let nextId = 1;
-            if (lastServ.rows.length > 0 && lastServ.rows[0].ID_SERV) {
-                const lastIdStr = lastServ.rows[0].ID_SERV.replace('SRV-', '');
-                const parsedId = parseInt(lastIdStr);
-                if (!isNaN(parsedId)) {
-                    nextId = parsedId + 1;
-                }
-            }
-            id_servicio = 'SRV-' + String(nextId).padStart(3, '0');
-        }
+        id_servicio = await generarSiguienteId('SERVICIOS', 'ID_SERV', 'SRV');
 
         await pool.query(`
             INSERT INTO SERVICIOS (ID_SERV, ID_CLI, TRAB_REAL, FECHA_EJEC, COSTO_SERV, ID_EMP)
@@ -1367,7 +1621,7 @@ app.post('/api/pedidos', async (req, res) => {
         }
 
         // Validación de catálogo para tipo de envío (E30)
-        const tiposEnvValidos = ['a domicilio', 'recogida en tienda', 'domicilio', 'tienda', 'sucursal'];
+        const tiposEnvValidos = ['a domicilio', 'recogida en tienda'];
         if (!tiposEnvValidos.includes(tip_env.trim().toLowerCase())) {
             return res.status(400).json({
                 exito: false,
@@ -1444,42 +1698,12 @@ app.post('/api/pedidos', async (req, res) => {
         }
 
         if (id_rep && typeof id_rep === 'string' && id_rep.trim()) {
-            const repCheck = await pool.query('SELECT COUNT(*) AS "total" FROM EMPLEADOS WHERE ID_EMP = $1', [id_rep.trim()]);
-            if (parseInt(repCheck.rows[0].total) === 0) {
+            const repCheck = await pool.query('SELECT PUE_EMP AS "PUE_EMP" FROM EMPLEADOS WHERE ID_EMP = $1', [id_rep.trim()]);
+            if (repCheck.rows.length === 0) {
                 return res.status(400).json({ exito: false, error: 'El repartidor seleccionado no existe en el sistema.' });
             }
-        }
-
-        // Generar ID único para PEDIDOS sin colisiones
-        let nextPedNum = 1;
-        try {
-            const maxPedRes = await pool.query(`SELECT ID_PED AS "ID_PED" FROM PEDIDOS WHERE ID_PED IS NOT NULL`);
-            let maxPedId = 0;
-            for (const row of maxPedRes.rows) {
-                if (row.ID_PED) {
-                    const match = String(row.ID_PED).match(/(\d+)/);
-                    if (match) {
-                        const num = parseInt(match[1], 10);
-                        if (!isNaN(num) && num > maxPedId) maxPedId = num;
-                    }
-                }
-            }
-            const countPedResult = await pool.query('SELECT COUNT(*) AS "total" FROM PEDIDOS');
-            const totalPedCount = parseInt(countPedResult.rows[0]?.total, 10) || 0;
-            nextPedNum = Math.max(maxPedId, totalPedCount) + 1;
-        } catch (e) {
-            console.error('Error calculando ID_PED:', e.message);
-        }
-
-        id_ped = 'PED-' + String(nextPedNum).padStart(3, '0');
-        let idPedExiste = true;
-        while (idPedExiste) {
-            const checkPedId = await pool.query('SELECT COUNT(*) AS "total" FROM PEDIDOS WHERE ID_PED = $1', [id_ped]);
-            if (parseInt(checkPedId.rows[0]?.total, 10) === 0) {
-                idPedExiste = false;
-            } else {
-                nextPedNum++;
-                id_ped = 'PED-' + String(nextPedNum).padStart(3, '0');
+            if (!esPuestoRepartidor(repCheck.rows[0].PUE_EMP)) {
+                return res.status(400).json({ exito: false, error: 'El empleado seleccionado no tiene el puesto de Repartidor.' });
             }
         }
 
@@ -1504,6 +1728,9 @@ app.post('/api/pedidos', async (req, res) => {
             return res.status(400).json({ exito: false, error: 'El total del pedido solo acepta valores numéricos mayores o iguales a 0 (RN-16).' });
         }
         const totalFinal = Math.round((totalCalculado + Number.EPSILON) * 100) / 100;
+        if (tot_pedido !== undefined && tot_pedido !== null && String(tot_pedido).trim() !== '' && Math.abs(redondear(tot_pedido) - totalFinal) > 0.004) {
+            return res.status(400).json({ exito: false, error: `El total enviado (${redondear(tot_pedido).toFixed(2)}) no coincide con el calculado (${totalFinal.toFixed(2)}).` });
+        }
 
         if (totalFinal > MAX_MONTO_PERMITIDO) {
             return res.status(400).json({
@@ -1511,6 +1738,12 @@ app.post('/api/pedidos', async (req, res) => {
                 error: 'El total del pedido excede el límite permitido (máximo 99,999,999.99).'
             });
         }
+
+        if (tiem_entrega !== undefined && tiem_entrega !== null && String(tiem_entrega).trim() !== '' && !esTiempoEntregaValido(tiem_entrega)) {
+            return res.status(400).json({ exito: false, error: 'El tiempo de entrega debe ser un número seguido de horas o días (ejemplo: 2 días).' });
+        }
+
+        id_ped = await generarSiguienteId('PEDIDOS', 'ID_PED', 'PED');
 
         await pool.query(`
             INSERT INTO PEDIDOS (ID_PED, TIP_PED, TIP_ENV, DIR_ENVIO, ID_CLI, ID_PRO, NUM_CAN, ID_PLANTA, NUM_CAN_PLANT, ID_REP, TIEM_ENTREGA, TOT_PEDIDO)
@@ -1545,12 +1778,13 @@ app.get('/api/pedidos', async (req, res) => {
                 pd.TIP_PED AS "TIP_PED", 
                 pd.TIP_ENV AS "TIP_ENV", 
                 COALESCE(pd.DIR_ENVIO, 'N/A') AS "DIR_ENVIO",
-                c.NOM_CLI AS "NOM_CLI",
-                COALESCE(p.DESC_PRO, 'N/A') AS "DESC_PRO",
-                COALESCE(pl.NOM_COM, COALESCE(pl.NOM_CTFO, 'N/A')) AS "NOM_PLANTA",
+                pd.ID_CLI AS "ID_CLI",
+                COALESCE(c.NOM_CLI, pd.ID_CLI || ' (referencia rota)', 'N/A') AS "NOM_CLI",
+                COALESCE(p.DESC_PRO, pd.ID_PRO || ' (referencia rota)', 'N/A') AS "DESC_PRO",
+                COALESCE(pl.NOM_COM, pl.NOM_CTFO, pd.ID_PLANTA || ' (referencia rota)', 'N/A') AS "NOM_PLANTA",
                 COALESCE(pd.NUM_CAN, 0) AS "NUM_CAN",
                 COALESCE(pd.NUM_CAN_PLANT, 0) AS "NUM_CAN_PLANT",
-                COALESCE(e.NOM_EMP, 'Sin Asignar') AS "REPARTIDOR",
+                COALESCE(e.NOM_EMP, pd.ID_REP || ' (referencia rota)', 'N/A') AS "REPARTIDOR",
                 pd.TIEM_ENTREGA AS "TIEM_ENTREGA",
                 CAST(COALESCE(pd.TOT_PEDIDO, 0) AS FLOAT) AS "TOT_PEDIDO"
             FROM PEDIDOS pd
@@ -1558,7 +1792,7 @@ app.get('/api/pedidos', async (req, res) => {
             LEFT JOIN PRODUCTOS p ON pd.ID_PRO = p.ID_PRO
             LEFT JOIN PLANTAS pl ON pd.ID_PLANTA = pl.ID_PLANTA
             LEFT JOIN EMPLEADOS e ON pd.ID_REP = e.ID_EMP
-            ORDER BY pd.ID_PED DESC
+            ORDER BY NULLIF(REGEXP_REPLACE(pd.ID_PED, '[^0-9]', '', 'g'), '')::bigint DESC
         `);
         res.json(result.rows);
     } catch (err) {
@@ -1710,12 +1944,18 @@ app.post('/api/ventas', async (req, res) => {
             });
         }
 
-        // Validación N2: El total de la venta debe ser mayor a 0 (no se permiten ventas con total $0.00)
-        if (numTotal <= 0) {
-            return res.status(400).json({ 
-                exito: false, 
-                error: 'El total de la venta debe ser mayor a 0 (no se permiten ventas con total $0.00).' 
-            });
+        // E61: el total $0.00 es válido cuando los artículos cuestan $0
+        if (numTotal < 0) {
+            return res.status(400).json({ exito: false, error: 'El total de la venta no puede ser negativo (RN-16).' });
+        }
+
+        // E45: el total lo determina el servidor
+        const totalCalculadoVenta = await calcularTotalArticulos(
+            cantProdFinal ? id_producto : null, cantProdFinal,
+            cantPlantFinal ? id_planta : null, cantPlantFinal
+        );
+        if (Math.abs(numTotal - totalCalculadoVenta) > 0.004) {
+            return res.status(400).json({ exito: false, error: `El total enviado (${numTotal.toFixed(2)}) no coincide con el calculado (${totalCalculadoVenta.toFixed(2)}).` });
         }
 
         if (numSaldo < 0) {
@@ -1732,60 +1972,55 @@ app.post('/api/ventas', async (req, res) => {
             });
         }
 
-        const idempotencyKey = req.headers['idempotency-key'] || req.body?.idempotency_key;
-        claveVenta = idempotencyKey 
-            ? String(idempotencyKey).trim() 
-            : `${id_cliente}_${id_producto || ''}_${cant_producto || 0}_${id_planta || ''}_${cant_planta || 0}_${numTotal}_${numSaldo}_${formaPagoFinal}`;
+        // E60: la clave de idempotencia se guarda en la BD (sobrevive a reinicios)
+        const idempotencyKey = String(req.headers['idempotency-key'] || req.body?.idempotency_key || '').trim().slice(0, 120) || null;
+        claveVenta = idempotencyKey
+            || `${id_cliente}_${id_producto || ''}_${cantProdFinal}_${id_planta || ''}_${cantPlantFinal}_${numTotal}_${numSaldo}_${formaPagoFinal}`;
+
+        const respuestaDe = idVen => ({
+            exito: true,
+            mensaje: 'Venta registrada exitosamente',
+            ticket: {
+                id_venta: idVen, id_cliente, forma_pago: formaPagoFinal, total: numTotal, saldo: numSaldo,
+                cant_producto: cantProdFinal, cant_planta: cantPlantFinal,
+                cajero: obtenerUsuarioSolicitante(req) || cajero, fecha: new Date().toLocaleString()
+            }
+        });
+        const buscarPorClave = async () => {
+            if (!idempotencyKey) return null;
+            const r = await pool.query('SELECT ID_VEN AS "ID_VEN" FROM VENTAS WHERE CLAVE_IDEMPOTENCIA = $1', [idempotencyKey]);
+            return r.rows[0]?.ID_VEN || null;
+        };
+
+        const yaRegistrada = await buscarPorClave();
+        if (yaRegistrada) return res.json(respuestaDe(yaRegistrada));
+
+        // Sin clave del cliente: una venta idéntica en los últimos 60 segundos se considera reenvío
+        if (!idempotencyKey) {
+            const igual = await pool.query(`
+                SELECT ID_VEN AS "ID_VEN" FROM VENTAS
+                WHERE ID_CLI = $1 AND COALESCE(ID_PRO, '') = $2 AND COALESCE(ID_PLANTA, '') = $3 AND FORM_PAGO = $4
+                  AND TOT_PAGO = $5 AND SALDO_PAGO = $6 AND NUM_CAN = $7 AND NUM_CAN_PLANT = $8
+                  AND FECHA_COMP > NOW() - INTERVAL '60 seconds'
+                LIMIT 1
+            `, [id_cliente.trim(), String(id_producto || '').trim(), String(id_planta || '').trim(), formaPagoFinal, numTotal, numSaldo, cantProdFinal, cantPlantFinal]);
+            if (igual.rows[0]?.ID_VEN) return res.json(respuestaDe(igual.rows[0].ID_VEN));
+        }
 
         if (ventasRecientes.has(claveVenta)) {
-            const registro = ventasRecientes.get(claveVenta);
-            if (Date.now() - registro.timestamp < 10000) {
-                try {
-                    const respuestaExistente = await registro.promesa;
-                    return res.json(respuestaExistente);
-                } catch (e) {
-                    ventasRecientes.delete(claveVenta);
-                }
+            try {
+                return res.json(await ventasRecientes.get(claveVenta).promesa);
+            } catch (e) {
+                ventasRecientes.delete(claveVenta);
             }
         }
 
         const ejecutarRegistroVenta = async () => {
-            let nextId = 1;
-            try {
-                const maxVenRes = await pool.query(`SELECT ID_VEN AS "ID_VEN" FROM VENTAS WHERE ID_VEN IS NOT NULL`);
-                let maxVenId = 0;
-                for (const row of maxVenRes.rows) {
-                    if (row.ID_VEN) {
-                        const match = String(row.ID_VEN).match(/(\d+)/);
-                        if (match) {
-                            const num = parseInt(match[1], 10);
-                            if (!isNaN(num) && num > maxVenId) maxVenId = num;
-                        }
-                    }
-                }
-                const countVenResult = await pool.query('SELECT COUNT(*) AS "total" FROM VENTAS');
-                const totalVenCount = parseInt(countVenResult.rows[0]?.total, 10) || 0;
-                nextId = Math.max(maxVenId, totalVenCount) + 1;
-            } catch (e) {
-                console.error('Error calculando ID_VEN:', e.message);
-            }
-
-            id_venta = 'VEN-' + String(nextId).padStart(3, '0');
-            let idVenExiste = true;
-            while (idVenExiste) {
-                const checkVenId = await pool.query('SELECT COUNT(*) AS "total" FROM VENTAS WHERE ID_VEN = $1', [id_venta]);
-                if (parseInt(checkVenId.rows[0]?.total, 10) === 0) {
-                    idVenExiste = false;
-                } else {
-                    nextId++;
-                    id_venta = 'VEN-' + String(nextId).padStart(3, '0');
-                }
-            }
-
+            id_venta = await generarSiguienteId('VENTAS', 'ID_VEN', 'VEN');
             try {
                 await pool.query(`
-                    INSERT INTO VENTAS (ID_VEN, ID_CLI, ID_PRO, ID_PLANTA, FECHA_COMP, FORM_PAGO, TOT_PAGO, SALDO_PAGO, NUM_CAN, NUM_CAN_PLANT)
-                    VALUES ($1, $2, $3, $4, NOW(), $5, $6, $7, $8, $9)
+                    INSERT INTO VENTAS (ID_VEN, ID_CLI, ID_PRO, ID_PLANTA, FECHA_COMP, FORM_PAGO, TOT_PAGO, SALDO_PAGO, NUM_CAN, NUM_CAN_PLANT, CLAVE_IDEMPOTENCIA)
+                    VALUES ($1, $2, $3, $4, NOW(), $5, $6, $7, $8, $9, $10)
                 `, [
                     id_venta,
                     id_cliente.trim(),
@@ -1795,42 +2030,21 @@ app.post('/api/ventas', async (req, res) => {
                     numTotal,
                     numSaldo,
                     cantProdFinal,
-                    cantPlantFinal
+                    cantPlantFinal,
+                    idempotencyKey
                 ]);
             } catch (insertErr) {
+                // E97: nunca guardar una venta sin cantidades
                 if (insertErr.code === '42703') {
-                    await pool.query(`
-                        INSERT INTO VENTAS (ID_VEN, ID_CLI, ID_PRO, ID_PLANTA, FECHA_COMP, FORM_PAGO, TOT_PAGO, SALDO_PAGO)
-                        VALUES ($1, $2, $3, $4, NOW(), $5, $6, $7)
-                    `, [
-                        id_venta,
-                        id_cliente.trim(),
-                        id_producto && id_producto.trim() ? id_producto.trim() : null,
-                        id_planta && id_planta.trim() ? id_planta.trim() : null,
-                        formaPagoFinal,
-                        numTotal,
-                        numSaldo
-                    ]);
-                } else {
-                    throw insertErr;
+                    throw Object.assign(new Error('Faltan columnas en VENTAS'), { faltanColumnas: true });
                 }
+                if (insertErr.code === '23505') {
+                    const existente = await buscarPorClave();
+                    if (existente) return respuestaDe(existente);
+                }
+                throw insertErr;
             }
-
-            return { 
-                exito: true, 
-                mensaje: 'Venta registrada exitosamente',
-                ticket: { 
-                    id_venta, 
-                    id_cliente, 
-                    forma_pago: formaPagoFinal, 
-                    total: numTotal, 
-                    saldo: numSaldo, 
-                    cant_producto: cantProdFinal,
-                    cant_planta: cantPlantFinal,
-                    cajero: cajero || 'Administrador',
-                    fecha: new Date().toLocaleString() 
-                }
-            };
+            return respuestaDe(id_venta);
         };
 
         const promesaVenta = ejecutarRegistroVenta();
@@ -1841,6 +2055,9 @@ app.post('/api/ventas', async (req, res) => {
     } catch (err) {
         if (claveVenta) {
             ventasRecientes.delete(claveVenta);
+        }
+        if (err.faltanColumnas) {
+            return res.status(500).json({ exito: false, error: 'No se registró la venta: faltan las columnas NUM_CAN / NUM_CAN_PLANT / CLAVE_IDEMPOTENCIA en la tabla VENTAS.' });
         }
         responderErrorPostgres(res, err, id_venta, 'Ocurrió un error en el servidor al intentar registrar la venta.', '--- ERROR AL REGISTRAR VENTA ---');
     }
@@ -1853,11 +2070,13 @@ app.get('/api/ventas', async (req, res) => {
             SELECT 
                 v.ID_VEN AS "ID_VEN", 
                 v.ID_CLI AS "ID_CLI", 
-                COALESCE(c.NOM_CLI, 'Cliente General') AS "NOM_CLI",
+                COALESCE(c.NOM_CLI, v.ID_CLI || ' (referencia rota)', 'N/A') AS "NOM_CLI",
+                v.NUM_CAN AS "NUM_CAN",
+                v.NUM_CAN_PLANT AS "NUM_CAN_PLANT",
                 COALESCE(v.ID_PRO, 'N/A') AS "ID_PRO", 
-                COALESCE(p.DESC_PRO, 'N/A') AS "DESC_PRO",
+                COALESCE(p.DESC_PRO, v.ID_PRO || ' (referencia rota)', 'N/A') AS "DESC_PRO",
                 COALESCE(v.ID_PLANTA, 'N/A') AS "ID_PLANTA", 
-                COALESCE(pl.NOM_COM, COALESCE(pl.NOM_CTFO, 'N/A')) AS "NOM_PLANTA",
+                COALESCE(pl.NOM_COM, pl.NOM_CTFO, v.ID_PLANTA || ' (referencia rota)', 'N/A') AS "NOM_PLANTA",
                 v.FECHA_COMP AS "FECHA_COMP", 
                 v.FORM_PAGO AS "FORM_PAGO", 
                 ROUND(CAST(COALESCE(v.TOT_PAGO, 0) AS NUMERIC), 2)::float AS "TOT_PAGO", 
@@ -1892,13 +2111,7 @@ app.get('/api/dashboard/proveedores', async (req, res) => {
                 ID_PROV AS "ID_PROV", 
                 COALESCE(TIP_SUM, '') AS "TIP_SUM", 
                 NOM_PROV AS "NOM_PROV", 
-                COALESCE(
-                    CASE 
-                        WHEN RFC_PROV IS NULL OR TRIM(RFC_PROV) = '' OR UPPER(TRIM(RFC_PROV)) = 'N/A' OR RFC_PROV !~ '^[A-Za-zÑñ&]{3,4}[0-9]{6}[A-Za-z0-9]{3}$' THEN NULL 
-                        ELSE TRIM(RFC_PROV) 
-                    END, 
-                    ''
-                ) AS "RFC_PROV", 
+                COALESCE(TRIM(RFC_PROV), '') AS "RFC_PROV", 
                 COALESCE(DIR_PROV, '') AS "DIR_PROV", 
                 COALESCE(CON_PROV, '') AS "CON_PROV", 
                 COALESCE(PRO_PROV, '') AS "PRO_PROV" 
@@ -1961,10 +2174,7 @@ app.get('/api/dashboard/productos', async (req, res) => {
                 ID_PRO AS "ID_PRO", 
                 COALESCE(TIP_PRO, '') AS "TIP_PRO", 
                 DESC_PRO AS "DESC_PRO", 
-                CASE 
-                    WHEN STOCK_PRO IS NULL THEN NULL 
-                    ELSE GREATEST(STOCK_PRO, 0) 
-                END AS "STOCK_PRO", 
+                GREATEST(COALESCE(STOCK_PRO, 0), 0) AS "STOCK_PRO", 
                 CASE 
                     WHEN PREC_PRO IS NULL THEN NULL 
                     ELSE ROUND(CAST(GREATEST(PREC_PRO, 0) AS NUMERIC), 2)::float 
@@ -1979,7 +2189,13 @@ app.get('/api/dashboard/productos', async (req, res) => {
 
 app.get('/api/dashboard/pedidos', async (req, res) => {
     try {
-        const result = await pool.query('SELECT ID_PED AS "ID_PED", TIP_PED AS "TIP_PED", ID_CLI AS "ID_CLI", ROUND(CAST(COALESCE(TOT_PEDIDO, 0) AS NUMERIC), 2)::float AS "TOT_PEDIDO" FROM PEDIDOS WHERE TOT_PEDIDO > 0');
+        const result = await pool.query(`
+            SELECT ID_PED AS "ID_PED", TIP_PED AS "TIP_PED", TIP_ENV AS "TIP_ENV", DIR_ENVIO AS "DIR_ENVIO", ID_CLI AS "ID_CLI",
+                   ID_PRO AS "ID_PRO", NUM_CAN AS "NUM_CAN", ID_PLANTA AS "ID_PLANTA", NUM_CAN_PLANT AS "NUM_CAN_PLANT",
+                   ID_REP AS "ID_REP", TIEM_ENTREGA AS "TIEM_ENTREGA",
+                   CAST(TOT_PEDIDO AS FLOAT) AS "TOT_PEDIDO"
+            FROM PEDIDOS ORDER BY NULLIF(REGEXP_REPLACE(ID_PED, '[^0-9]', '', 'g'), '')::bigint
+        `);
         res.json(result.rows);
     } catch (err) { res.status(500).json({ error: 'Error' }); }
 });
@@ -1987,17 +2203,10 @@ app.get('/api/dashboard/pedidos', async (req, res) => {
 app.get('/api/dashboard/servicios', async (req, res) => {
     try {
         const result = await pool.query(`
-            SELECT 
-                ID_SERV AS "ID_SERV", 
-                ID_CLI AS "ID_CLI", 
-                TRAB_REAL AS "TRAB_REAL", 
-                CASE 
-                    WHEN COSTO_SERV IS NULL THEN NULL 
-                    ELSE ROUND(CAST(GREATEST(COSTO_SERV, 0) AS NUMERIC), 2)::float 
-                END AS "COSTO_SERV" 
-            FROM SERVICIOS 
-            WHERE COSTO_SERV IS NULL OR COSTO_SERV >= 0
-            ORDER BY ID_SERV
+            SELECT ID_SERV AS "ID_SERV", ID_CLI AS "ID_CLI", TRAB_REAL AS "TRAB_REAL",
+                   TO_CHAR(FECHA_EJEC, 'YYYY-MM-DD') AS "FECHA_EJEC",
+                   CAST(COSTO_SERV AS FLOAT) AS "COSTO_SERV", ID_EMP AS "ID_EMP"
+            FROM SERVICIOS ORDER BY NULLIF(REGEXP_REPLACE(ID_SERV, '[^0-9]', '', 'g'), '')::bigint
         `);
         res.json(result.rows);
     } catch (err) { res.status(500).json({ error: 'Error' }); }
@@ -2008,12 +2217,13 @@ app.get('/api/dashboard/catalogo-servicios', async (req, res) => {
         const result = await pool.query(`
             SELECT 
                 ID_CAT_SERV AS "ID_CAT_SERV", 
-                NOM_SERV AS "NOM_SERV", 
-                CASE 
-                    WHEN COSTO_EST IS NULL THEN NULL 
-                    ELSE ROUND(CAST(GREATEST(COSTO_EST, 0) AS NUMERIC), 2)::float 
-                END AS "COSTO_EST" 
-            FROM CAT_SERVICIOS 
+                NOM_SERV AS "NOM_SERV",
+                COALESCE(DESC_SERV, '') AS "DESC_SERV",
+                CASE
+                    WHEN COSTO_EST IS NULL THEN NULL
+                    ELSE ROUND(CAST(GREATEST(COSTO_EST, 0) AS NUMERIC), 2)::float
+                END AS "COSTO_EST"
+            FROM CAT_SERVICIOS
             WHERE COSTO_EST IS NULL OR COSTO_EST >= 0
         `);
         res.json(result.rows);
@@ -2022,7 +2232,13 @@ app.get('/api/dashboard/catalogo-servicios', async (req, res) => {
 
 app.get('/api/dashboard/ventas', async (req, res) => {
     try {
-        const result = await pool.query('SELECT ID_VEN AS "ID_VEN", ID_CLI AS "ID_CLI", FORM_PAGO AS "FORM_PAGO", ROUND(CAST(COALESCE(TOT_PAGO, 0) AS NUMERIC), 2)::float AS "TOT_PAGO", ROUND(CAST(COALESCE(SALDO_PAGO, 0) AS NUMERIC), 2)::float AS "SALDO_PAGO" FROM VENTAS');
+        const result = await pool.query(`
+            SELECT ID_VEN AS "ID_VEN", ID_CLI AS "ID_CLI", ID_PRO AS "ID_PRO", NUM_CAN AS "NUM_CAN",
+                   ID_PLANTA AS "ID_PLANTA", NUM_CAN_PLANT AS "NUM_CAN_PLANT",
+                   TO_CHAR(FECHA_COMP, 'YYYY-MM-DD HH24:MI:SS') AS "FECHA_COMP", FORM_PAGO AS "FORM_PAGO",
+                   CAST(TOT_PAGO AS FLOAT) AS "TOT_PAGO", CAST(SALDO_PAGO AS FLOAT) AS "SALDO_PAGO"
+            FROM VENTAS ORDER BY NULLIF(REGEXP_REPLACE(ID_VEN, '[^0-9]', '', 'g'), '')::bigint
+        `);
         result.rows.forEach(r => {
             if (r.TOT_PAGO !== undefined && r.TOT_PAGO !== null) {
                 r.TOT_PAGO = Math.round((Number(r.TOT_PAGO) + Number.EPSILON) * 100) / 100;
@@ -2039,13 +2255,16 @@ app.get('/api/dashboard/ventas', async (req, res) => {
 app.get('/api/usuarios', async (req, res) => {
     try {
         const result = await pool.query(`
-            SELECT 
-                COALESCE(ID_USUARIO, USERNAME) AS "ID_USUARIO", 
-                USERNAME AS "USERNAME", 
-                ROL AS "ROL", 
-                ID_EMP AS "ID_EMP", 
-                COALESCE(ESTADO, 'Activo') AS "ESTADO" 
-            FROM USUARIOS
+            SELECT
+                COALESCE(u.ID_USUARIO, u.USERNAME) AS "ID_USUARIO",
+                u.USERNAME AS "USERNAME",
+                u.ROL AS "ROL",
+                u.ID_EMP AS "ID_EMP",
+                e.NOM_EMP AS "NOM_EMP",
+                COALESCE(u.ESTADO, 'Activo') AS "ESTADO"
+            FROM USUARIOS u
+            LEFT JOIN EMPLEADOS e ON u.ID_EMP = e.ID_EMP
+            ORDER BY NULLIF(REGEXP_REPLACE(u.ID_USUARIO, '[^0-9]', '', 'g'), '')::bigint
         `);
         res.json(result.rows);
     } catch (err) {
@@ -2133,68 +2352,16 @@ app.post('/api/usuarios', async (req, res) => {
             }
         }
 
-        // Generar ID único para USUARIOS sin colisiones (USR-001, ..., USR-013, etc.)
-        let nextNum = 1;
-        try {
-            const maxRes = await pool.query(`SELECT TRIM(ID_USUARIO) AS "ID_USUARIO" FROM USUARIOS WHERE ID_USUARIO IS NOT NULL`);
-            let maxId = 0;
-            for (const row of maxRes.rows) {
-                const rawId = row.ID_USUARIO || row.id_usuario || (row && Object.values(row)[0]);
-                if (rawId) {
-                    const match = String(rawId).match(/(\d+)/);
-                    if (match) {
-                        const num = parseInt(match[1], 10);
-                        if (!isNaN(num) && num > maxId) maxId = num;
-                    }
-                }
-            }
-            const countResult = await pool.query('SELECT COUNT(*) AS "total" FROM USUARIOS');
-            const totalCount = parseInt(countResult.rows[0]?.total, 10) || 0;
-            nextNum = Math.max(maxId, totalCount) + 1;
-        } catch (e) {
-            console.error('Error calculando ID_USUARIO:', e.message);
-        }
-
-        id_usuario = 'USR-' + String(nextNum).padStart(3, '0');
-        let idExiste = true;
-        while (idExiste) {
-            const checkId = await pool.query('SELECT COUNT(*) AS "total" FROM USUARIOS WHERE TRIM(ID_USUARIO) = TRIM($1)', [id_usuario]);
-            if (parseInt(checkId.rows[0]?.total, 10) === 0) {
-                idExiste = false;
-            } else {
-                nextNum++;
-                id_usuario = 'USR-' + String(nextNum).padStart(3, '0');
-            }
-        }
+        id_usuario = await generarSiguienteId('USUARIOS', 'ID_USUARIO', 'USR');
 
         // Cifrado criptográfico de la contraseña antes de guardar en base de datos (RN-41 / N10)
         const passwordHash = hashearPassword(password);
 
-        // Inserción con reintento automático si ocurre colisión de llave primaria (pkey)
-        let insertExitoso = false;
-        let intentos = 0;
-        while (!insertExitoso && intentos < 5) {
-            intentos++;
-            id_usuario = 'USR-' + String(nextNum).padStart(3, '0');
-            try {
-                await pool.query(`
-                    INSERT INTO USUARIOS (ID_USUARIO, USERNAME, PASSWORD, ROL, ID_EMP, ESTADO)
-                    VALUES ($1, $2, $3, $4, $5, 'Activo')
-                `, [id_usuario, usernameLimpio, passwordHash, rolFinal, idEmpFinal]);
-                insertExitoso = true;
-                await registrarAuditoria(req, 'CREAR', id_usuario, null, { username: usernameLimpio, rol: rolFinal, id_emp: idEmpFinal });
-            } catch (insertErr) {
-                const esColisionId = insertErr.code === '23505' && (
-                    (insertErr.constraint && insertErr.constraint.toLowerCase().includes('pkey')) ||
-                    (insertErr.detail && insertErr.detail.toLowerCase().includes('id_usuario'))
-                );
-                if (esColisionId && intentos < 5) {
-                    nextNum++;
-                } else {
-                    throw insertErr;
-                }
-            }
-        }
+        await pool.query(`
+            INSERT INTO USUARIOS (ID_USUARIO, USERNAME, PASSWORD, ROL, ID_EMP, ESTADO)
+            VALUES ($1, $2, $3, $4, $5, 'Activo')
+        `, [id_usuario, usernameLimpio, passwordHash, rolFinal, idEmpFinal]);
+        await registrarAuditoria(req, 'CREAR', id_usuario, null, { username: usernameLimpio, rol: rolFinal, id_emp: idEmpFinal });
 
         res.json({ exito: true, mensaje: `Usuario "${usernameLimpio}" registrado con éxito (ID: ${id_usuario})` });
     } catch (err) {
@@ -2249,6 +2416,7 @@ app.put('/api/usuarios/:id/estado', async (req, res) => {
             WHERE ID_USUARIO = $2 OR USERNAME = $2
         `, [estado, idUsuario]);
 
+        if (estado !== estadoPrevio) await invalidarSesiones(req.registroActual.USERNAME);
         await registrarAuditoria(req, 'CAMBIO_ESTADO', idUsuario, { estado: estadoPrevio }, { estado });
 
         res.json({ exito: true, mensaje: `Estado del usuario actualizado a ${estado}` });
@@ -2410,7 +2578,12 @@ app.put('/api/usuarios/:id', async (req, res) => {
         `;
         await pool.query(query, values);
 
+        const cambioPassword = typeof passwordVal === 'string' && passwordVal.trim() !== '';
+        const cambioEstado = estadoVal && normalizarEstado(estadoVal) !== (normalizarEstado(req.registroActual.ESTADO) || 'Activo');
+        if (cambioPassword || cambioEstado) await invalidarSesiones(req.registroActual.USERNAME);
+
         await registrarAuditoria(req, 'MODIFICAR', idUsuario, datosPrevios, {
+            ...(cambioPassword ? { password: true } : {}),
             username: usernameLimpio,
             rol: rolVal,
             id_emp: idEmpVal,
@@ -2559,10 +2732,7 @@ app.get('/api/proveedores/:id', async (req, res) => {
                 ID_PROV AS "ID_PROV", 
                 TIP_SUM AS "TIP_SUM", 
                 NOM_PROV AS "NOM_PROV", 
-                CASE 
-                    WHEN RFC_PROV IS NULL OR TRIM(RFC_PROV) = '' OR UPPER(TRIM(RFC_PROV)) = 'N/A' OR RFC_PROV !~ '^[A-Za-zÑñ&]{3,4}[0-9]{6}[A-Za-z0-9]{3}$' THEN NULL 
-                    ELSE TRIM(RFC_PROV) 
-                END AS "RFC_PROV", 
+                TRIM(RFC_PROV) AS "RFC_PROV", 
                 DIR_PROV AS "DIR_PROV", 
                 COALESCE(CON_PROV, '') AS "CON_PROV", 
                 PRO_PROV AS "PRO_PROV" 
@@ -2812,7 +2982,7 @@ app.put('/api/empleados/:id', async (req, res) => {
                 values.push(Math.round((numSueldo + Number.EPSILON) * 100) / 100);
             } else {
                 updates.push(`SUE_EMP = $${paramIdx++}`);
-                values.push(null);
+                values.push(0);
             }
         }
 
@@ -3086,13 +3256,50 @@ app.put('/api/actualizar', async (req, res) => {
         const tienePermiso = await verificarAccesoAdmin(req, res);
         if (!tienePermiso) return;
 
-        const { tabla, idColumn, idValue, campos } = req.body || {};
-        
-        if (!tabla || !/^[a-zA-Z0-9_]+$/.test(tabla)) {
-            return res.status(400).json({ exito: false, error: 'Tabla inválida' });
+        const cuerpo = req.body || {};
+        const tabla = String(cuerpo.tabla || '').toUpperCase();
+        const def = Object.prototype.hasOwnProperty.call(TABLAS_NEGOCIO, tabla) ? TABLAS_NEGOCIO[tabla] : null;
+        if (!def) {
+            return res.status(400).json({ exito: false, error: 'Tabla inválida o no permitida.' });
         }
-        if (!idColumn || !/^[a-zA-Z0-9_]+$/.test(idColumn)) {
-            return res.status(400).json({ exito: false, error: 'Columna ID inválida' });
+        const idColumn = def.id;
+        if (String(cuerpo.idColumn || '').toUpperCase() !== idColumn) {
+            return res.status(400).json({ exito: false, error: `Columna ID inválida: para ${tabla} solo se permite ${idColumn}.` });
+        }
+        const idValue = String(cuerpo.idValue ?? '').trim();
+        if (!idValue) {
+            return res.status(400).json({ exito: false, error: 'Debe indicar el identificador del registro.' });
+        }
+        const campos = {};
+        for (const [k, v] of Object.entries(cuerpo.campos || {})) {
+            const col = k.toUpperCase();
+            if (col === idColumn) continue; // los IDs son inmutables (RN-05)
+            if (!def.columnas.includes(col)) {
+                return res.status(400).json({ exito: false, error: `La columna ${k} no se puede modificar en ${tabla}.` });
+            }
+            campos[col] = v;
+        }
+        if (Object.keys(campos).length === 0) {
+            return res.status(400).json({ exito: false, error: 'Sin cambios para actualizar.' });
+        }
+        const rActual = await pool.query(`SELECT * FROM ${tabla} WHERE TRIM(${idColumn}) = TRIM($1)`, [idValue]);
+        if (!rActual.rows.length) {
+            return res.status(404).json({ exito: false, error: 'Registro no encontrado.' });
+        }
+        const actual = mayusculas(rActual.rows[0]);
+        if (tabla === 'EMPLEADOS' && Object.prototype.hasOwnProperty.call(campos, 'SUE_EMP') && String(campos.SUE_EMP ?? '').trim() === '') {
+            campos.SUE_EMP = 0; // E83
+        }
+        const errorReglas = await validarEdicion(tabla, actual, campos);
+        if (errorReglas) {
+            return res.status(400).json({ exito: false, error: errorReglas });
+        }
+        // El editor envía la fila completa: lo que no cambió se omite para que un dato antiguo no bloquee la edición
+        for (const [col, valor] of Object.entries(campos)) {
+            if (col !== 'PASSWORD' && mismoValor(valor, actual[col])) delete campos[col];
+        }
+        if (Object.keys(campos).length === 0) {
+            return res.json({ exito: true, mensaje: 'No había cambios que guardar.' });
         }
 
         // Validación de precio no negativo para PRODUCTOS según RN-16 (CU-21 / CU-48)
@@ -3167,36 +3374,6 @@ app.put('/api/actualizar', async (req, res) => {
             }
         }
 
-        // Validación de cantidad de pedido según N1 (mayor que 0)
-        if (tabla.toUpperCase() === 'PEDIDOS' || Object.keys(campos || {}).some(k => k.toUpperCase() === 'NUM_CAN' || k.toUpperCase() === 'NUM_CAN_PLANT')) {
-            for (const key of Object.keys(campos || {})) {
-                if (key.toUpperCase() === 'NUM_CAN' || key.toLowerCase() === 'num_can') {
-                    const rawCan = campos[key];
-                    if (rawCan !== undefined && rawCan !== null && String(rawCan).trim() !== '') {
-                        const numCan = aNumero(rawCan);
-                        if (isNaN(numCan) || !Number.isInteger(numCan) || numCan <= 0) {
-                            return res.status(400).json({
-                                exito: false,
-                                error: 'La cantidad del producto debe ser un número entero mayor que 0.'
-                            });
-                        }
-                    }
-                }
-                if (key.toUpperCase() === 'NUM_CAN_PLANT' || key.toLowerCase() === 'num_can_plant') {
-                    const rawCan = campos[key];
-                    if (rawCan !== undefined && rawCan !== null && String(rawCan).trim() !== '') {
-                        const numCan = aNumero(rawCan);
-                        if (isNaN(numCan) || !Number.isInteger(numCan) || numCan <= 0) {
-                            return res.status(400).json({
-                                exito: false,
-                                error: 'La cantidad de la planta debe ser un número entero mayor que 0.'
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
         // Validación de total mayor que 0 para VENTAS según N2
         if (tabla.toUpperCase() === 'VENTAS' || Object.keys(campos || {}).some(k => k.toUpperCase() === 'TOT_PAGO')) {
             for (const key of Object.keys(campos || {})) {
@@ -3204,10 +3381,10 @@ app.put('/api/actualizar', async (req, res) => {
                     const rawTotal = campos[key];
                     if (rawTotal !== undefined && rawTotal !== null && String(rawTotal).trim() !== '') {
                         const numTotal = aNumero(rawTotal);
-                        if (isNaN(numTotal) || numTotal <= 0) {
+                        if (isNaN(numTotal) || numTotal < 0) {
                             return res.status(400).json({
                                 exito: false,
-                                error: 'El total de la venta debe ser mayor a 0 (no se permiten ventas con total $0.00).'
+                                error: 'El total de la venta no puede ser negativo.'
                             });
                         }
                     }
@@ -3410,6 +3587,8 @@ app.put('/api/actualizar', async (req, res) => {
         let values = [];
         let index = 1;
         
+        if (String(campos.PASSWORD ?? '').trim() === '') delete campos.PASSWORD;
+
         for (const key of Object.keys(campos || {})) {
             if (key !== idColumn && /^[a-zA-Z0-9_]+$/.test(key)) {
                 let valor = campos[key];
@@ -3614,7 +3793,7 @@ app.put('/api/actualizar', async (req, res) => {
 
                     // Cifrado criptográfico de contraseñas y validación de longitud (E25 / RN-41 / N10)
                     if (keyUpper === 'PASSWORD') {
-                        if (!esPasswordHasheada(String(valor))) {
+                        {
                             if (String(valor).trim().length < 4) {
                                 return res.status(400).json({
                                     exito: false,
@@ -3632,12 +3811,17 @@ app.put('/api/actualizar', async (req, res) => {
             }
         }
         
-        if (setQuery.length === 0) return res.json({ exito: true });
+        if (setQuery.length === 0) return res.status(400).json({ exito: false, error: 'Sin cambios para actualizar.' });
 
         values.push(idValue);
         const query = `UPDATE ${tabla} SET ${setQuery.join(', ')} WHERE ${idColumn} = $${index}`;
         await pool.query(query, values);
-        
+
+        if (tabla === 'USUARIOS') {
+            const nuevaPassword = String(campos.PASSWORD ?? '').trim() !== '';
+            const nuevoEstado = campos.ESTADO && normalizarEstado(campos.ESTADO) !== (normalizarEstado(actual.ESTADO) || 'Activo');
+            if (nuevaPassword || nuevoEstado) await invalidarSesiones(actual.USERNAME);
+        }
         if (tabla.toUpperCase() === 'USUARIOS') {
             await registrarAuditoria(req, 'MODIFICAR_PANEL', idValue, null, campos);
         }
@@ -3669,26 +3853,15 @@ app.put('/api/actualizar', async (req, res) => {
 
 // Función centralizada para eliminación con verificación de dependencias (RN-26 / CU-18 / RN-34 / RN-35 / N5)
 async function procesarEliminacion(req, res, tabla, idColumn, idValue) {
-    if (!tabla || !/^[a-zA-Z0-9_]+$/.test(tabla)) {
-        return res.status(400).json({ exito: false, error: 'Nombre de tabla inválido.' });
+    const tablaPedida = String(tabla || '').toUpperCase();
+    if (!Object.prototype.hasOwnProperty.call(TABLAS_NEGOCIO, tablaPedida)) {
+        return res.status(400).json({ exito: false, error: 'Tabla inválida o no permitida.' });
     }
-
-    const mapIdCols = {
-        'PROVEEDORES': 'ID_PROV',
-        'CLIENTES': 'ID_CLI',
-        'EMPLEADOS': 'ID_EMP',
-        'PRODUCTOS': 'ID_PRO',
-        'PLANTAS': 'ID_PLANTA',
-        'PEDIDOS': 'ID_PED',
-        'VENTAS': 'ID_VEN',
-        'SERVICIOS': 'ID_SERV',
-        'CAT_SERVICIOS': 'ID_CAT_SERV',
-        'USUARIOS': 'ID_USUARIO'
-    };
-
-    const col = (idColumn && /^[a-zA-Z0-9_]+$/.test(idColumn)) 
-        ? idColumn 
-        : (mapIdCols[tabla.toUpperCase()] || 'ID');
+    tabla = tablaPedida;
+    const col = TABLAS_NEGOCIO[tabla].id;
+    if (idColumn && String(idColumn).toUpperCase() !== col) {
+        return res.status(400).json({ exito: false, error: `Columna ID inválida: para ${tabla} solo se permite ${col}.` });
+    }
 
     if (!idValue) {
         return res.status(400).json({ exito: false, error: 'Debe proporcionar el identificador del registro a eliminar.' });
@@ -3727,6 +3900,10 @@ async function procesarEliminacion(req, res, tabla, idColumn, idValue) {
         const checkServ = await pool.query('SELECT COUNT(*) AS "total" FROM SERVICIOS WHERE TRIM(ID_EMP) = TRIM($1)', [idStr]);
         const totUsr = parseInt(checkUsr.rows[0]?.total, 10) || 0;
         const totServ = parseInt(checkServ.rows[0]?.total, 10) || 0;
+        const checkRep = await pool.query('SELECT COUNT(*) AS "total" FROM PEDIDOS WHERE TRIM(ID_REP) = TRIM($1)', [idStr]);
+        if ((parseInt(checkRep.rows[0]?.total, 10) || 0) > 0) {
+            return res.status(400).json({ exito: false, error: `No se puede eliminar el empleado "${idStr}" porque tiene pedidos asignados (RN-26).` });
+        }
         if (totUsr > 0 || totServ > 0) {
             return res.status(400).json({
                 exito: false,
@@ -3872,250 +4049,61 @@ entidadesEliminables.forEach(({ ruta, tabla, idCol }) => {
 });
 
 // Limpieza de datos inválidos y artefactos heredados en Supabase (N8 / E5)
+// Objetos mínimos que necesita la aplicación. No modifica ni borra datos existentes.
+async function prepararEsquema() {
+    // E98: contador de IDs y de versiones de sesión
+    await pool.query('CREATE TABLE IF NOT EXISTS CONTADORES_ID (PREFIJO VARCHAR(100) PRIMARY KEY, ULTIMO INTEGER NOT NULL)');
+    // Impide que la tabla quede expuesta por la API pública de Supabase
+    await pool.query('ALTER TABLE CONTADORES_ID ENABLE ROW LEVEL SECURITY');
+    await pool.query('ALTER TABLE VENTAS ADD COLUMN IF NOT EXISTS NUM_CAN INTEGER DEFAULT 1');
+    await pool.query('ALTER TABLE VENTAS ADD COLUMN IF NOT EXISTS NUM_CAN_PLANT INTEGER DEFAULT 1');
+    // E60
+    await pool.query('ALTER TABLE VENTAS ADD COLUMN IF NOT EXISTS CLAVE_IDEMPOTENCIA VARCHAR(120)');
+    await pool.query('CREATE UNIQUE INDEX IF NOT EXISTS ux_ventas_idempotencia ON VENTAS (CLAVE_IDEMPOTENCIA)');
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS AUDITORIA_USUARIOS (
+            ID_AUDITORIA SERIAL PRIMARY KEY,
+            FECHA_HORA TIMESTAMP DEFAULT NOW(),
+            USUARIO_RESPONSABLE VARCHAR(80),
+            ACCION VARCHAR(50),
+            ID_USUARIO_AFECTADO VARCHAR(20),
+            DATOS_ANTERIORES TEXT,
+            DATOS_NUEVOS TEXT,
+            ORIGEN VARCHAR(100)
+        )
+    `);
+}
+
+// E55: mantenimiento que NUNCA borra registros ni usa IDs fijos. Solo convierte textos opcionales vacíos en NULL (E32).
+// E88: un stock NULL se trata como 0 en todas las consultas y validaciones.
 async function limpiarDatosInvalidosBaseDatos() {
+    const OPCIONALES = {
+        CLIENTES: ['TEL_CLI', 'DIR_CLI', 'COM_CLI', 'PREF_CLI', 'COR_CLI'],
+        PROVEEDORES: ['DIR_PROV', 'CON_PROV', 'RFC_PROV', 'TIP_SUM', 'PRO_PROV'],
+        EMPLEADOS: ['DIR_EMP', 'PUE_EMP', 'HOR_EMP', 'CURP_EMP', 'TIP_EMP'],
+        PRODUCTOS: ['TIP_PRO'],
+        PLANTAS: ['TAM_PLANT', 'TIP_PLANTA'],
+        PEDIDOS: ['DIR_ENVIO']
+    };
     try {
-        console.log('Iniciando limpieza de datos inválidos y pruebas negativas heredadas en Supabase (N8 / E5)...');
-
-        // 1. CLIENTES: Eliminar CLI-026 y clientes sin nombre si no tienen referencias activas (RN-12 / N8)
-        const resCli = await pool.query(`
-            DELETE FROM CLIENTES 
-            WHERE (ID_CLI = 'CLI-026' OR NOM_CLI IS NULL OR TRIM(NOM_CLI) = '')
-              AND ID_CLI NOT IN (SELECT ID_CLI FROM VENTAS WHERE ID_CLI IS NOT NULL)
-              AND ID_CLI NOT IN (SELECT ID_CLI FROM PEDIDOS WHERE ID_CLI IS NOT NULL)
-              AND ID_CLI NOT IN (SELECT ID_CLI FROM SERVICIOS WHERE ID_CLI IS NOT NULL)
-        `);
-        await pool.query(`
-            UPDATE CLIENTES 
-            SET NOM_CLI = 'Cliente General' 
-            WHERE (ID_CLI = 'CLI-026' OR NOM_CLI IS NULL OR TRIM(NOM_CLI) = '')
-        `);
-
-        // 1.1 Limpieza de 22 correos inválidos en CLIENTES (E7): poner COR_CLI = NULL
-        // IDs: vacíos CLI-007, CLI-008, CLI-011, CLI-012, CLI-020, CLI-035, CLI-036, CLI-039, CLI-041;
-        // mario.torres@ CLI-028, CLI-029, CLI-034, CLI-043; sin @ CLI-027, CLI-042, CLI-014;
-        // abc@ CLI-006, CLI-010; Maria.torres@ CLI-032; morio.torred@ CLI-033; N/A CLI-001; qa.empleado@correo,com CLI-004.
-        const idsCorreosInvalidosE7 = [
-            'CLI-001', 'CLI-004', 'CLI-006', 'CLI-007', 'CLI-008', 'CLI-010',
-            'CLI-011', 'CLI-012', 'CLI-014', 'CLI-020', 'CLI-027', 'CLI-028',
-            'CLI-029', 'CLI-032', 'CLI-033', 'CLI-034', 'CLI-035', 'CLI-036',
-            'CLI-039', 'CLI-041', 'CLI-042', 'CLI-043'
-        ];
-        const resCorreos = await pool.query(`
-            UPDATE CLIENTES 
-            SET COR_CLI = NULL 
-            WHERE ID_CLI IN (${idsCorreosInvalidosE7.map((_, i) => `$${i + 1}`).join(', ')})
-               OR TRIM(COALESCE(COR_CLI, '')) = ''
-               OR LOWER(TRIM(COR_CLI)) = 'n/a'
-               OR (COR_CLI IS NOT NULL AND COR_CLI NOT LIKE '%@%.%')
-        `, idsCorreosInvalidosE7);
-        console.log(`[Limpieza E7] Correos inválidos en CLIENTES actualizados a NULL: ${resCorreos.rowCount || 0}`);
-
-        // 2. EMPLEADOS: Eliminar EMP-013, EMP-019 y empleados con sueldo negativo (RN-16 / N8)
-        await pool.query(`
-            UPDATE USUARIOS SET ID_EMP = NULL 
-            WHERE ID_EMP IN ('EMP-013', 'EMP-019') 
-               OR ID_EMP IN (SELECT ID_EMP FROM EMPLEADOS WHERE SUE_EMP < 0)
-        `);
-        await pool.query(`
-            UPDATE SERVICIOS SET ID_EMP = NULL 
-            WHERE ID_EMP IN ('EMP-013', 'EMP-019') 
-               OR ID_EMP IN (SELECT ID_EMP FROM EMPLEADOS WHERE SUE_EMP < 0)
-        `);
-        const resEmp = await pool.query(`
-            DELETE FROM EMPLEADOS 
-            WHERE ID_EMP IN ('EMP-013', 'EMP-019') OR SUE_EMP < 0
-        `);
-        await pool.query(`UPDATE EMPLEADOS SET SUE_EMP = 0 WHERE SUE_EMP < 0`);
-
-        // 3. PRODUCTOS: Eliminar PRO-003, PRO-005, PRO-014, PRO-015, PRO-018 y productos con precio/stock negativo (RN-16 / RN-17 / N8)
-        const resPro = await pool.query(`
-            DELETE FROM PRODUCTOS
-            WHERE (ID_PRO IN ('PRO-003', 'PRO-005', 'PRO-014', 'PRO-015', 'PRO-018') OR PREC_PRO < 0 OR STOCK_PRO < 0)
-              AND ID_PRO NOT IN (SELECT ID_PRO FROM VENTAS WHERE ID_PRO IS NOT NULL)
-              AND ID_PRO NOT IN (SELECT ID_PRO FROM PEDIDOS WHERE ID_PRO IS NOT NULL)
-        `);
-        await pool.query(`UPDATE PRODUCTOS SET PREC_PRO = 0 WHERE PREC_PRO < 0`);
-        await pool.query(`UPDATE PRODUCTOS SET STOCK_PRO = 0 WHERE STOCK_PRO < 0`);
-
-        // 4. PLANTAS: Eliminar PLN-014, PLN-021, PLN-005, PLN-004, PLN-013, PLN-020 y plantas con stock/precio negativo (RN-16 / RN-17 / N8)
-        const resPln = await pool.query(`
-            DELETE FROM PLANTAS
-            WHERE (ID_PLANTA IN ('PLN-014', 'PLN-021', 'PLN-005', 'PLN-004', 'PLN-013', 'PLN-020') OR STOCK_PLANT < 0 OR PREC_PLANTA < 0)
-              AND ID_PLANTA NOT IN (SELECT ID_PLANTA FROM VENTAS WHERE ID_PLANTA IS NOT NULL)
-              AND ID_PLANTA NOT IN (SELECT ID_PLANTA FROM PEDIDOS WHERE ID_PLANTA IS NOT NULL)
-        `);
-        await pool.query(`UPDATE PLANTAS SET STOCK_PLANT = 0 WHERE STOCK_PLANT < 0`);
-        await pool.query(`UPDATE PLANTAS SET PREC_PLANTA = 0 WHERE PREC_PLANTA < 0`);
-
-        // 5. CAT_SERVICIOS: Eliminar CSV-010, CSV-016 y servicios de catálogo con costo negativo (RN-16 / RN-33 / N8 / E5)
-        // Corregido: se elimina la condición errónea contra SERVICIOS (SERVICIOS no tiene ID_CAT_SERV)
-        const resCat = await pool.query(`
-            DELETE FROM CAT_SERVICIOS
-            WHERE ID_CAT_SERV IN ('CSV-010', 'CSV-016') OR COSTO_EST < 0
-        `);
-        await pool.query(`UPDATE CAT_SERVICIOS SET COSTO_EST = 0 WHERE COSTO_EST < 0`);
-
-        // 5.1 Limpieza E32: Convertir cadenas vacías o con solo espacios a NULL en campos opcionales de todas las tablas
-        await pool.query(`
-            UPDATE CLIENTES SET TEL_CLI = NULL WHERE TEL_CLI IS NOT NULL AND TRIM(TEL_CLI) = '';
-            UPDATE CLIENTES SET DIR_CLI = NULL WHERE DIR_CLI IS NOT NULL AND TRIM(DIR_CLI) = '';
-            UPDATE CLIENTES SET COM_CLI = NULL WHERE COM_CLI IS NOT NULL AND TRIM(COM_CLI) = '';
-            UPDATE CLIENTES SET PREF_CLI = NULL WHERE PREF_CLI IS NOT NULL AND TRIM(PREF_CLI) = '';
-            UPDATE CLIENTES SET COR_CLI = NULL WHERE COR_CLI IS NOT NULL AND TRIM(COR_CLI) = '';
-
-            UPDATE PROVEEDORES SET DIR_PROV = NULL WHERE DIR_PROV IS NOT NULL AND TRIM(DIR_PROV) = '';
-            UPDATE PROVEEDORES SET CON_PROV = NULL WHERE CON_PROV IS NOT NULL AND TRIM(CON_PROV) = '';
-            UPDATE PROVEEDORES SET RFC_PROV = NULL WHERE RFC_PROV IS NOT NULL AND TRIM(RFC_PROV) = '';
-            UPDATE PROVEEDORES SET RFC_PROV = NULL WHERE RFC_PROV IS NOT NULL AND (TRIM(RFC_PROV) = '' OR UPPER(TRIM(RFC_PROV)) = 'N/A' OR RFC_PROV !~ '^[A-Za-zÑñ&]{3,4}[0-9]{6}[A-Za-z0-9]{3}$');
-            UPDATE PROVEEDORES SET TIP_SUM = NULL WHERE TIP_SUM IS NOT NULL AND TRIM(TIP_SUM) = '';
-            UPDATE PROVEEDORES SET PRO_PROV = NULL WHERE PRO_PROV IS NOT NULL AND TRIM(PRO_PROV) = '';
-
-            UPDATE EMPLEADOS SET DIR_EMP = NULL WHERE DIR_EMP IS NOT NULL AND TRIM(DIR_EMP) = '';
-            UPDATE EMPLEADOS SET PUE_EMP = NULL WHERE PUE_EMP IS NOT NULL AND TRIM(PUE_EMP) = '';
-            UPDATE EMPLEADOS SET HOR_EMP = NULL WHERE HOR_EMP IS NOT NULL AND TRIM(HOR_EMP) = '';
-            UPDATE EMPLEADOS SET CURP_EMP = NULL WHERE CURP_EMP IS NOT NULL AND TRIM(CURP_EMP) = '';
-            UPDATE EMPLEADOS SET TIP_EMP = NULL WHERE TIP_EMP IS NOT NULL AND TRIM(TIP_EMP) = '';
-
-            UPDATE PRODUCTOS SET TIP_PRO = NULL WHERE TIP_PRO IS NOT NULL AND TRIM(TIP_PRO) = '';
-
-            UPDATE PLANTAS SET TAM_PLANT = NULL WHERE TAM_PLANT IS NOT NULL AND TRIM(TAM_PLANT) = '';
-            UPDATE PLANTAS SET TIP_PLANTA = NULL WHERE TIP_PLANTA IS NOT NULL AND TRIM(TIP_PLANTA) = '';
-
-            UPDATE PEDIDOS SET DIR_ENVIO = NULL WHERE DIR_ENVIO IS NOT NULL AND TRIM(DIR_ENVIO) = '';
-
-            UPDATE USUARIOS SET ID_EMP = NULL WHERE ID_EMP IS NOT NULL AND TRIM(ID_EMP) = '';
-        `);
-        console.log('[Limpieza E32] Cadenas vacías o espacios convertidas a NULL en campos opcionales.');
-
-        // Registro en log de filas eliminadas por tabla
-        console.log(`[Limpieza] Filas eliminadas por tabla: CLIENTES: ${resCli.rowCount || 0}, EMPLEADOS: ${resEmp.rowCount || 0}, PRODUCTOS: ${resPro.rowCount || 0}, PLANTAS: ${resPln.rowCount || 0}, CAT_SERVICIOS: ${resCat.rowCount || 0}`);
-
-        // Verificación con SELECT de que no quedan registros inválidos
-        const checkSelect = await pool.query(`
-            SELECT 
-                (SELECT COUNT(*) FROM CLIENTES WHERE ID_CLI = 'CLI-026' OR NOM_CLI IS NULL OR TRIM(NOM_CLI) = '') AS "clientes_invalidos",
-                (SELECT COUNT(*) FROM CLIENTES WHERE ID_CLI IN (${idsCorreosInvalidosE7.map(id => `'${id}'`).join(', ')}) AND COR_CLI IS NOT NULL) AS "correos_e7_no_nulos",
-                (SELECT COUNT(*) FROM EMPLEADOS WHERE ID_EMP IN ('EMP-013', 'EMP-019') OR SUE_EMP < 0) AS "empleados_invalidos",
-                (SELECT COUNT(*) FROM PRODUCTOS WHERE ID_PRO IN ('PRO-003', 'PRO-005', 'PRO-014', 'PRO-015', 'PRO-018') OR PREC_PRO < 0 OR STOCK_PRO < 0) AS "productos_invalidos",
-                (SELECT COUNT(*) FROM PLANTAS WHERE ID_PLANTA IN ('PLN-014', 'PLN-021', 'PLN-005', 'PLN-004', 'PLN-013', 'PLN-020') OR STOCK_PLANT < 0 OR PREC_PLANTA < 0) AS "plantas_invalidas",
-                (SELECT COUNT(*) FROM CAT_SERVICIOS WHERE ID_CAT_SERV IN ('CSV-010', 'CSV-016') OR COSTO_EST < 0) AS "cat_servicios_invalidos"
-        `);
-        const v = checkSelect.rows[0];
-        console.log(`[Verificación SELECT post-limpieza] Registros inválidos restantes en BD: CLIENTES sin nombre: ${v.clientes_invalidos}, CLIENTES con correo inválido E7: ${v.correos_e7_no_nulos}, EMPLEADOS: ${v.empleados_invalidos}, PRODUCTOS: ${v.productos_invalidos}, PLANTAS: ${v.plantas_invalidas}, CAT_SERVICIOS: ${v.cat_servicios_invalidos}`);
-
-        // 6. Restricciones CHECK, 7. AUDITORIA_USUARIOS y 8. Restauración de USR-011
-        await pool.query(`
-            DO $$
-            BEGIN
-                IF NOT EXISTS (SELECT 1 FROM information_schema.table_constraints WHERE constraint_name = 'chk_sue_emp_no_negativo') THEN
-                    ALTER TABLE EMPLEADOS ADD CONSTRAINT chk_sue_emp_no_negativo CHECK (SUE_EMP >= 0);
-                END IF;
-
-                IF NOT EXISTS (SELECT 1 FROM information_schema.table_constraints WHERE constraint_name = 'chk_prec_pro_no_negativo') THEN
-                    ALTER TABLE PRODUCTOS ADD CONSTRAINT chk_prec_pro_no_negativo CHECK (PREC_PRO >= 0);
-                END IF;
-
-                IF NOT EXISTS (SELECT 1 FROM information_schema.table_constraints WHERE constraint_name = 'chk_stock_pro_no_negativo') THEN
-                    ALTER TABLE PRODUCTOS ADD CONSTRAINT chk_stock_pro_no_negativo CHECK (STOCK_PRO >= 0);
-                END IF;
-
-                IF NOT EXISTS (SELECT 1 FROM information_schema.table_constraints WHERE constraint_name = 'chk_stock_plant_no_negativo') THEN
-                    ALTER TABLE PLANTAS ADD CONSTRAINT chk_stock_plant_no_negativo CHECK (STOCK_PLANT >= 0);
-                END IF;
-
-                IF NOT EXISTS (SELECT 1 FROM information_schema.table_constraints WHERE constraint_name = 'chk_prec_planta_no_negativo') THEN
-                    ALTER TABLE PLANTAS ADD CONSTRAINT chk_prec_planta_no_negativo CHECK (PREC_PLANTA >= 0);
-                END IF;
-
-                IF NOT EXISTS (SELECT 1 FROM information_schema.table_constraints WHERE constraint_name = 'chk_costo_est_no_negativo') THEN
-                    ALTER TABLE CAT_SERVICIOS ADD CONSTRAINT chk_costo_est_no_negativo CHECK (COSTO_EST >= 0);
-                END IF;
-
-                IF NOT EXISTS (SELECT 1 FROM information_schema.table_constraints WHERE constraint_name = 'chk_nom_cli_no_vacio') THEN
-                    ALTER TABLE CLIENTES ADD CONSTRAINT chk_nom_cli_no_vacio CHECK (NOM_CLI IS NOT NULL AND TRIM(NOM_CLI) <> '');
-                END IF;
-
-                IF NOT EXISTS (
-                    SELECT 1 FROM information_schema.columns 
-                    WHERE lower(table_name) = 'ventas' AND lower(column_name) = 'num_can'
-                ) THEN
-                    ALTER TABLE VENTAS ADD COLUMN NUM_CAN INTEGER DEFAULT 1;
-                END IF;
-
-                IF NOT EXISTS (
-                    SELECT 1 FROM information_schema.columns 
-                    WHERE lower(table_name) = 'ventas' AND lower(column_name) = 'num_can_plant'
-                ) THEN
-                    ALTER TABLE VENTAS ADD COLUMN NUM_CAN_PLANT INTEGER DEFAULT 1;
-                END IF;
-
-                IF NOT EXISTS (
-                    SELECT 1 FROM information_schema.tables 
-                    WHERE LOWER(table_name) = 'auditoria_usuarios'
-                ) THEN
-                    CREATE TABLE AUDITORIA_USUARIOS (
-                        ID_AUDITORIA SERIAL PRIMARY KEY,
-                        FECHA_HORA TIMESTAMP DEFAULT NOW(),
-                        USUARIO_RESPONSABLE VARCHAR(80),
-                        ACCION VARCHAR(50),
-                        ID_USUARIO_AFECTADO VARCHAR(20),
-                        DATOS_ANTERIORES TEXT,
-                        DATOS_NUEVOS TEXT,
-                        ORIGEN VARCHAR(100)
-                    );
-                END IF;
-
-                IF NOT EXISTS (SELECT 1 FROM USUARIOS WHERE TRIM(ID_USUARIO) = 'USR-011') THEN
-                    INSERT INTO USUARIOS (ID_USUARIO, USERNAME, PASSWORD, ROL, ID_EMP, ESTADO)
-                    VALUES (
-                        'USR-011', 
-                        CASE WHEN EXISTS (SELECT 1 FROM USUARIOS WHERE LOWER(TRIM(USERNAME)) = 'aux_externo_w') 
-                             THEN 'usr011_operador' 
-                             ELSE 'aux_externo_w' END, 
-                        'pbkdf2$sha512$100000$7bf1aef9d4fdc14af13679ba976607c4$45d0da13fcc7b0a24f920fe63d0ecda703bf658bdb91563f50c37cf365bed4475a862565e8cd41101b31f911f9f414f325ae083f83e9721bb5918c3b0f416ea3', 
-                        'Empleado', 
-                        (SELECT ID_EMP FROM EMPLEADOS WHERE ID_EMP = 'EMP-011' LIMIT 1), 
-                        'Activo'
-                    );
-
-                    INSERT INTO AUDITORIA_USUARIOS (USUARIO_RESPONSABLE, ACCION, ID_USUARIO_AFECTADO, DATOS_ANTERIORES, DATOS_NUEVOS, ORIGEN)
-                    VALUES (
-                        'Sistema / Mantenimiento N9', 
-                        'RESTAURAR_HUECO', 
-                        'USR-011', 
-                        'Registro faltante detectado en auditoría N9 (eliminado en prueba CU-18)', 
-                        'Usuario USR-011 restaurado con éxito para completar el catálogo de 12 usuarios', 
-                        'limpiarDatosInvalidosBaseDatos'
-                    );
-                END IF;
-            END $$;
-        `);
-
-        console.log('Limpieza de datos inválidos completada exitosamente en Supabase (N8 / E5).');
-        return {
-            exito: true,
-            borrados: {
-                clientes: resCli.rowCount || 0,
-                empleados: resEmp.rowCount || 0,
-                productos: resPro.rowCount || 0,
-                plantas: resPln.rowCount || 0,
-                cat_servicios: resCat.rowCount || 0
-            },
-            verificacion: v
-        };
-    } catch (limpiezaErr) {
-        console.error('Aviso durante la limpieza de datos inválidos:', limpiezaErr.message);
-        return { exito: false, error: limpiezaErr.message };
+        let corregidos = 0;
+        for (const [tabla, columnas] of Object.entries(OPCIONALES)) {
+            for (const c of columnas) {
+                const r = await pool.query(`UPDATE ${tabla} SET ${c} = NULL WHERE ${c} IS NOT NULL AND TRIM(${c}) = ''`);
+                corregidos += r.rowCount || 0;
+            }
+        }
+        return { exito: true, corregidos, borrados: 0 };
+    } catch (err) {
+        console.error('Aviso durante la normalización de datos:', err.message);
+        return { exito: false, error: err.message };
     }
 }
 
-app.get('/api/mantenimiento/limpiar-invalidos', async (req, res) => {
-    try {
-        const resultado = await limpiarDatosInvalidosBaseDatos();
-        res.json({ exito: true, mensaje: 'Base de datos limpiada exitosamente.', completado: resultado });
-    } catch (e) {
-        res.status(500).json({ exito: false, error: e.message });
-    }
+// E68: las acciones que escriben en la base de datos solo se ejecutan por POST y con sesión de administrador
+app.post('/api/mantenimiento/limpiar-invalidos', async (req, res) => {
+    const resultado = await limpiarDatosInvalidosBaseDatos();
+    res.status(resultado.exito ? 200 : 500).json({ exito: resultado.exito, completado: resultado });
 });
 
 // Obtener historial de auditoría de usuarios (N9)
@@ -4303,79 +4291,10 @@ async function migrarContrasenasTextoPlano() {
     }
 }
 
-app.get('/api/mantenimiento/migrar-contrasenas', async (req, res) => {
+app.post('/api/mantenimiento/migrar-contrasenas', async (req, res) => {
     try {
         const resultado = await migrarContrasenasTextoPlano();
         res.json({ exito: true, mensaje: 'Migración de contraseñas a hashes ejecutada.', detalle: resultado });
-    } catch (e) {
-        res.status(500).json({ exito: false, error: e.message });
-    }
-});
-
-// Prueba de verificación CU-14: Crear dos empleados sin CURP seguidos debe funcionar y ambos deben quedar con CURP NULL
-async function ejecutarPruebaCU14() {
-    let emp1Id = null;
-    let emp2Id = null;
-    try {
-        const nom1 = `Test_CU14_A_${Date.now()}`;
-        const nom2 = `Test_CU14_B_${Date.now() + 1}`;
-
-        // 1. Primer empleado sin CURP
-        emp1Id = await generarSiguienteId('EMPLEADOS', 'ID_EMP', 'EMP');
-        await pool.query(`
-            INSERT INTO EMPLEADOS (ID_EMP, NOM_EMP, CURP_EMP, INI_ALTA, FIN_ALTA)
-            VALUES ($1, $2, NULL, NOW(), '2099-12-31')
-        `, [emp1Id, nom1]);
-
-        // 2. Segundo empleado sin CURP seguido
-        emp2Id = await generarSiguienteId('EMPLEADOS', 'ID_EMP', 'EMP');
-        await pool.query(`
-            INSERT INTO EMPLEADOS (ID_EMP, NOM_EMP, CURP_EMP, INI_ALTA, FIN_ALTA)
-            VALUES ($1, $2, NULL, NOW(), '2099-12-31')
-        `, [emp2Id, nom2]);
-
-        // 3. Verificar que ambos existen y ambos tienen CURP_EMP en NULL
-        const checkRes = await pool.query('SELECT ID_EMP, NOM_EMP, CURP_EMP FROM EMPLEADOS WHERE ID_EMP IN ($1, $2)', [emp1Id, emp2Id]);
-        const e1 = checkRes.rows.find(r => r.ID_EMP && r.ID_EMP.trim() === emp1Id);
-        const e2 = checkRes.rows.find(r => r.ID_EMP && r.ID_EMP.trim() === emp2Id);
-
-        const e1Valido = e1 && e1.CURP_EMP === null;
-        const e2Valido = e2 && e2.CURP_EMP === null;
-        const sonDistintos = emp1Id !== emp2Id;
-
-        // Limpiar registros de prueba
-        await pool.query('DELETE FROM EMPLEADOS WHERE ID_EMP IN ($1, $2)', [emp1Id, emp2Id]);
-
-        if (e1Valido && e2Valido && sonDistintos) {
-            return {
-                exito: true,
-                mensaje: `Prueba CU-14 superada: Se crearon dos empleados consecutivos (${emp1Id} y ${emp2Id}) sin CURP exitosamente y ambos quedaron con CURP NULL sin colisiones.`,
-                empleado1: { id: emp1Id, curp: null },
-                empleado2: { id: emp2Id, curp: null }
-            };
-        } else {
-            return {
-                exito: false,
-                error: `Falla en prueba CU-14: e1=${JSON.stringify(e1)}, e2=${JSON.stringify(e2)}`
-            };
-        }
-    } catch (err) {
-        if (emp1Id || emp2Id) {
-            try {
-                await pool.query('DELETE FROM EMPLEADOS WHERE ID_EMP IN ($1, $2)', [emp1Id, emp2Id]);
-            } catch (cleanupErr) {}
-        }
-        return {
-            exito: false,
-            error: 'Error en prueba CU-14: ' + err.message
-        };
-    }
-}
-
-app.get('/api/test/cu-14', async (req, res) => {
-    try {
-        const resultado = await ejecutarPruebaCU14();
-        res.status(resultado.exito ? 200 : 500).json(resultado);
     } catch (e) {
         res.status(500).json({ exito: false, error: e.message });
     }
@@ -4387,6 +4306,7 @@ app.listen(PORT, async () => {
     try {
         await pool.query('SELECT NOW()');
         console.log('Conexión exitosa a PostgreSQL en Supabase');
+        await prepararEsquema();
         await limpiarDatosInvalidosBaseDatos();
         await asegurarLongitudesDiccionarioDatos();
         await migrarContrasenasTextoPlano();

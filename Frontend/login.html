@@ -8,16 +8,18 @@
 <body style="display: flex; justify-content: center; align-items: center; height: 100vh; background-color: #f8f9fa;">
     <div class="card" style="width: 100%; max-width: 400px; padding: 30px;">
         <h2 style="text-align: center; color: var(--primary-color);">Vivero | Iniciar Sesión</h2>
-        <form onsubmit="realizarLogin(event)" style="margin-top: 20px;">
+        <form novalidate onsubmit="realizarLogin(event)" style="margin-top: 20px;">
             <div class="form-group">
                 <label>Usuario:</label>
-                <input type="text" id="username" required placeholder="Ingrese su usuario">
+                <input type="text" id="username" maxlength="80" required placeholder="Ingrese su usuario">
             </div>
             <div class="form-group">
                 <label>Contraseña:</label>
-                <input type="password" id="password" required placeholder="Ingrese su contraseña">
+                <input type="password" id="password" maxlength="72" required placeholder="Ingrese su contraseña">
+                <label style="display: block; margin-top: 6px; font-weight: normal;"><input type="checkbox" style="width: auto;" onchange="document.getElementById('password').type = this.checked ? 'text' : 'password'"> Ver contraseña</label>
             </div>
             <button type="submit" style="width: 100%; margin-top: 10px;">Ingresar</button>
+            <p style="text-align: center; font-size: 13px; margin-top: 12px;"><a href="#" onclick="avisar('Olvidé mi contraseña', 'Comuníquese con el administrador del sistema para que le asigne una nueva contraseña.'); return false;">Olvidé mi contraseña</a></p>
         </form>
     </div>
 
@@ -35,6 +37,10 @@
             event.preventDefault();
             const username = document.getElementById('username').value.trim();
             const password = document.getElementById('password').value;
+            if (!username || !password.trim()) {
+                avisar('Datos incompletos', 'Ingrese su usuario y su contraseña.');
+                return;
+            }
 
             fetch('/api/login', {
                 method: 'POST',
@@ -49,6 +55,7 @@
                     localStorage.setItem('tokenSesion', data.token);
                     window.location.href = 'dashboard.html';
                 } else {
+                    document.getElementById('password').value = '';
                     document.getElementById('tituloModal').innerText = "Acceso Denegado";
                     document.getElementById('textoModal').innerText = data.error || "Credenciales incorrectas.";
                     document.getElementById('modalMensaje').style.display = 'flex';
@@ -59,6 +66,12 @@
                 document.getElementById('textoModal').innerText = "Error de conexión con el servidor.";
                 document.getElementById('modalMensaje').style.display = 'flex';
             });
+        }
+
+        function avisar(titulo, texto) {
+            document.getElementById('tituloModal').innerText = titulo;
+            document.getElementById('textoModal').innerText = texto;
+            document.getElementById('modalMensaje').style.display = 'flex';
         }
 
         function cerrarModal() {

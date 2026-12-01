@@ -18,6 +18,48 @@
         });
     };
 
+    // E79: el rol y el usuario de la interfaz salen de la sesión verificada por el servidor.
+    // Se consulta antes de dibujar la página y sobrescribe cualquier valor alterado en el navegador.
+    if (window.location.pathname !== '/' && !window.location.pathname.endsWith('login.html')) {
+        let sesion = null;
+        let estadoHttp = 0;
+        try {
+            const x = new XMLHttpRequest();
+            x.open('GET', '/api/sesion', false);
+            x.setRequestHeader('Authorization', 'Bearer ' + (localStorage.getItem('tokenSesion') || ''));
+            x.send();
+            estadoHttp = x.status;
+            if (x.status === 200) sesion = JSON.parse(x.responseText);
+        } catch (e) { /* sin conexión: se conservan las protecciones del servidor */ }
+        if (sesion) {
+            localStorage.setItem('usuarioLogueado', sesion.usuario);
+            localStorage.setItem('rolUsuario', sesion.rol);
+        } else if (estadoHttp === 401) {
+            localStorage.clear();
+            window.location.replace('/');
+        } else {
+            localStorage.setItem('rolUsuario', '');
+        }
+    }
+
+    // E72: listas con aviso visible cuando la carga falla
+    window.cargarLista = function (url) {
+        return window.fetch(url).then(function (res) {
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            return res.json();
+        }).then(function (datos) {
+            if (!Array.isArray(datos)) throw new Error('Respuesta inesperada');
+            return datos;
+        });
+    };
+    window.falloCarga = function (id) {
+        const el = document.getElementById(id);
+        if (!el) return;
+        const mensaje = 'No se pudieron cargar los datos. Recargue la página.';
+        if (el.tagName === 'SELECT') el.innerHTML = '<option value="">' + mensaje + '</option>';
+        else el.innerHTML = '<p style="color:#b00020;padding:10px;">' + mensaje + '</p>';
+    };
+
     // 2. El texto se guarda literal en la base de datos y se escapa solo al mostrarlo (RN-19 / V-07)
     window.esc = function (valor) {
         if (valor === null || valor === undefined) return '';

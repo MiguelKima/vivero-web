@@ -58,15 +58,15 @@
             <form novalidate onsubmit="guardarCatalogo(event)">
                 <div class="form-group">
                     <label>Nombre del Servicio:</label>
-                    <input type="text" id="nom_serv" maxlength="150" required pattern=".*\S+.*" title="El nombre del servicio no puede estar vacío ni compuesto solo por espacios." placeholder="Ej. Mantenimiento de áreas verdes">
+                    <input type="text" id="nom_serv" maxlength="150" required placeholder="Ej. Mantenimiento de áreas verdes">
                 </div>
                 <div class="form-group">
                     <label>Descripción (Opcional):</label>
-                    <input type="text" id="desc_serv" placeholder="Ej. Poda, riego y fertilización general (Opcional)">
+                    <input type="text" id="desc_serv" maxlength="1000" placeholder="Ej. Poda, riego y fertilización general (Opcional)">
                 </div>
                 <div class="form-group">
                     <label>Costo Estándar ($):</label>
-                    <input type="text" inputmode="decimal" data-numero="decimal" id="costo_est" placeholder="Ej. 150.00">
+                    <input type="text" inputmode="decimal" data-numero="decimal" id="costo_est" maxlength="11" placeholder="Ej. 150.00">
                 </div>
                 <button type="submit">Guardar en Catálogo</button>
             </form>

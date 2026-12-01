@@ -106,7 +106,7 @@
 
                 <div class="form-group">
                     <label>Comentarios:</label>
-                    <input type="text" id="com_cli" placeholder="Ej. Cliente frecuente">
+                    <input type="text" id="com_cli" maxlength="1000" placeholder="Ej. Cliente frecuente">
                 </div>
                 <div class="form-group">
                     <label>Preferencia:</label>
@@ -128,24 +128,6 @@
     <script>
         let esExito = false;
         const dominiosComunes = ["@gmail.com", "@hotmail.com", "@outlook.com", "@yahoo.com", "@icloud.com", "@live.com"];
-
-        // Sanitización de entradas contra inyecciones SQL y etiquetas HTML (CU-52 / V-01 / V-07)
-        function sanitizarSqlYHtml(valor) {
-            if (valor === undefined || valor === null) return '';
-            let limpio = String(valor).trim();
-            limpio = limpio.replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '');
-            limpio = limpio.replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, '');
-            limpio = limpio.replace(/<[^>]+>/g, '');
-            limpio = limpio.replace(/javascript\s*:/gi, '');
-            limpio = limpio.replace(/on\w+\s*=/gi, '');
-            limpio = limpio.replace(/</g, '').replace(/>/g, '');
-            limpio = limpio.replace(/--+/g, '');
-            limpio = limpio.replace(/\/\*[\s\S]*?\*\//g, '');
-            limpio = limpio.replace(/;/g, '');
-            limpio = limpio.replace(/\b(DROP|TRUNCATE|ALTER|EXEC(UTE)?)\s+(TABLE|DATABASE|PROC(EDURE)?|VIEW)(\s+[a-zA-Z0-9_#]+)?\b/gi, '');
-            limpio = limpio.replace(/'\s*(OR|AND)\s*['\d\w]+\s*=\s*['\d\w]+/gi, '');
-            return limpio.trim();
-        }
 
         function manejarInputCorreo(input) {
             const valor = input.value;
@@ -257,11 +239,11 @@
 
             const datos = {
                 nom_cli: nom_cli,
-                dir_cli: sanitizarSqlYHtml(document.getElementById('dir_cli').value.trim()),
+                dir_cli: document.getElementById('dir_cli').value.trim(),
                 tel_cli: document.getElementById('tel_cli').value.trim(),
                 cor_cli: cor_cli,
-                com_cli: sanitizarSqlYHtml(document.getElementById('com_cli').value.trim()),
-                pref_cli: sanitizarSqlYHtml(document.getElementById('pref_cli').value.trim())
+                com_cli: document.getElementById('com_cli').value.trim(),
+                pref_cli: document.getElementById('pref_cli').value.trim()
             };
 
             fetch('/api/clientes', {
